@@ -1,0 +1,73 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://ros.org/wiki/xacro">
+
+  <xacro:macro name="suction_cup" params="prefix:=''">
+
+    <!-- 吸盘连接件：从ee_link紧贴延伸出来，无间隙 -->
+    <joint name="${prefix}suction_cup_joint" type="fixed">
+      <parent link="ee_link"/>
+      <child link="${prefix}suction_cup_link"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </joint>
+
+    <link name="${prefix}suction_cup_link">
+      <visual>
+        <geometry>
+          <cylinder radius="0.02" length="0.075"/>
+        </geometry>
+        <origin xyz="0 0 0.0375" rpy="0 0 0"/>
+        <material name="suction_dark">
+          <color rgba="0.2 0.2 0.2 1.0"/>
+        </material>
+      </visual>
+      <collision>
+        <geometry>
+          <cylinder radius="0.02" length="0.075"/>
+        </geometry>
+        <origin xyz="0 0 0.0375" rpy="0 0 0"/>
+      </collision>
+      <inertial>
+        <mass value="0.15"/>
+        <inertia ixx="0.00003" ixy="0" ixz="0" iyy="0.00003" iyz="0" izz="0.00003"/>
+      </inertial>
+    </link>
+
+    <!-- 吸盘接触面：suction_tip_link原点 = 真实吸盘接触面 -->
+    <!-- 从suction_cup_link顶部再延伸0.005m到接触面 -->
+    <!-- 总偏移：0.075(杆) + 0.005(橡胶片) = 0.080m -->
+    <joint name="${prefix}suction_tip_joint" type="fixed">
+      <parent link="${prefix}suction_cup_link"/>
+      <child link="${prefix}suction_tip_link"/>
+      <origin xyz="0 0 0.080" rpy="0 0 0"/>
+    </joint>
+
+    <link name="${prefix}suction_tip_link">
+      <visual>
+        <geometry>
+          <cylinder radius="0.018" length="0.005"/>
+        </geometry>
+        <!-- 视觉几何体中心在原点下方0.0025m，使原点对齐接触面 -->
+        <origin xyz="0 0 -0.0025" rpy="0 0 0"/>
+        <material name="suction_rubber">
+          <color rgba="0.1 0.1 0.1 1.0"/>
+        </material>
+      </visual>
+      <collision>
+        <geometry>
+          <cylinder radius="0.018" length="0.005"/>
+        </geometry>
+        <origin xyz="0 0 -0.0025" rpy="0 0 0"/>
+      </collision>
+    </link>
+
+    <!-- Gazebo material -->
+    <gazebo reference="${prefix}suction_cup_link">
+      <material>Gazebo/DarkGrey</material>
+    </gazebo>
+    <gazebo reference="${prefix}suction_tip_link">
+      <material>Gazebo/Black</material>
+    </gazebo>
+
+  </xacro:macro>
+
+</robot>

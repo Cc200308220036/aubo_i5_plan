@@ -1,0 +1,7 @@
+palletizing:
+  ros__parameters:
+    num_boxes: 4
+    box_size: 0.06
+    layers: 1
+    rows: 2
+    cols: 2

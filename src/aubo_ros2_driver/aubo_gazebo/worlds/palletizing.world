@@ -1,0 +1,227 @@
+<?xml version="1.0" ?>
+<sdf version="1.6">
+  <world name="palletizing_world">
+    <!-- Physics -->
+    <physics type="ode">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1</real_time_factor>
+    </physics>
+
+    <!-- Sun -->
+    <include>
+      <uri>model://sun</uri>
+    </include>
+
+    <!-- Ground Plane -->
+    <include>
+      <uri>model://ground_plane</uri>
+    </include>
+
+    <!-- Gazebo ROS State plugin for SetEntityState/GetEntityState services -->
+    <plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so">
+      <ros>
+        <namespace>/</namespace>
+      </ros>
+    </plugin>
+
+    <!--
+      场景布局：机械臂base在地面(z=0)
+      箱子尺寸：0.06 x 0.06 x 0.06 m
+
+      Pick区域（4个箱子并排放在地面，前方偏右）：
+        Box 1: x=0.40, y=-0.15
+        Box 2: x=0.40, y=-0.05
+        Box 3: x=0.50, y=-0.15
+        Box 4: x=0.50, y=-0.05
+
+      Place区域（2x2码放，前方偏左）：
+        Place 1: x=0.40, y=0.15
+        Place 2: x=0.40, y=0.21
+        Place 3: x=0.46, y=0.15
+        Place 4: x=0.46, y=0.21
+    -->
+
+    <!-- ===== Pick区域：4个箱子并排放在地面 ===== -->
+    <model name="box_1">
+      <static>false</static>
+      <pose>0.35 -0.20 0.03 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.1</mass>
+          <inertia>
+            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.00003</iyy><iyz>0</iyz>
+            <izz>0.00003</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+          <material>
+            <ambient>0.2 0.6 0.8 1</ambient>
+            <diffuse>0.2 0.6 0.8 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="box_2">
+      <static>false</static>
+      <pose>0.35 -0.10 0.03 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.1</mass>
+          <inertia>
+            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.00003</iyy><iyz>0</iyz>
+            <izz>0.00003</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+          <material>
+            <ambient>0.2 0.8 0.4 1</ambient>
+            <diffuse>0.2 0.8 0.4 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="box_3">
+      <static>false</static>
+      <pose>0.45 -0.20 0.03 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.1</mass>
+          <inertia>
+            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.00003</iyy><iyz>0</iyz>
+            <izz>0.00003</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+          <material>
+            <ambient>0.8 0.6 0.2 1</ambient>
+            <diffuse>0.8 0.6 0.2 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="box_4">
+      <static>false</static>
+      <pose>0.45 -0.10 0.03 0 0 0</pose>
+      <link name="link">
+        <inertial>
+          <mass>0.1</mass>
+          <inertia>
+            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.00003</iyy><iyz>0</iyz>
+            <izz>0.00003</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box><size>0.06 0.06 0.06</size></box>
+          </geometry>
+          <material>
+            <ambient>0.8 0.2 0.6 1</ambient>
+            <diffuse>0.8 0.2 0.6 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ===== Place区域：2x2码放标记 ===== -->
+    <model name="place_marker_1">
+      <static>true</static>
+      <pose>0.35 0.15 0.001 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <box><size>0.07 0.07 0.001</size></box>
+          </geometry>
+          <material>
+            <ambient>0.8 0.2 0.2 0.6</ambient>
+            <diffuse>0.8 0.2 0.2 0.6</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="place_marker_2">
+      <static>true</static>
+      <pose>0.35 0.21 0.001 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <box><size>0.07 0.07 0.001</size></box>
+          </geometry>
+          <material>
+            <ambient>0.2 0.8 0.2 0.6</ambient>
+            <diffuse>0.2 0.8 0.2 0.6</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="place_marker_3">
+      <static>true</static>
+      <pose>0.41 0.15 0.001 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <box><size>0.07 0.07 0.001</size></box>
+          </geometry>
+          <material>
+            <ambient>0.2 0.2 0.8 0.6</ambient>
+            <diffuse>0.2 0.2 0.8 0.6</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="place_marker_4">
+      <static>true</static>
+      <pose>0.41 0.21 0.001 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <box><size>0.07 0.07 0.001</size></box>
+          </geometry>
+          <material>
+            <ambient>0.8 0.8 0.2 0.6</ambient>
+            <diffuse>0.8 0.8 0.2 0.6</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+  </world>
+</sdf>
