@@ -1,43 +1,38 @@
 """
-吸盘控制节点 - 重力管理版本
+吸盘控制节点 - IFRA LinkAttacher Fixed Joint 方案
 
 核心逻辑：
-  attach: 启动高频(50Hz) SetEntityState 更新，强制 box 位置跟随吸盘 tip，
-          每帧设 twist=0 抵消重力 → 等效于 box 重力=0，不会振荡
-  detach: 停止位置更新，box 恢复受重力影响，自然落到地面
+  attach: 通过 IFRA LinkAttacher 创建 fixed joint，将 box 绑定到吸盘 link
+          物理引擎自动处理跟随，无需高频 SetEntityState，无震荡
+  detach: 删除 fixed joint，box 恢复自由体，受重力自然落到地面
 
-服务接口：
+服务接口（外部不变）：
   /suction/attach (std_srvs/Trigger): 绑定最近 box 到吸盘
-  /suction/detach (std_srvs/Trigger): 解绑 box，恢复重力
+  /suction/detach (std_srvs/Trigger): 解绑 box
 
-Gazebo 接口：
-  /set_entity_state (SetEntityState): 更新 box 位置+速度
-  /model_states 话题订阅: 获取 box 位置（避免服务调用死锁）
+Gazebo 接口（IFRA_LinkAttacher）：
+  ATTACHLINK (linkattacher_msgs/srv/AttachLink): 创建 fixed joint
+  DETACHLINK (linkattacher_msgs/srv/DetachLink): 删除 fixed joint
+  /model_states 话题订阅: 获取 box 位置（用于接触判断）
 """
 import rclpy
 from rclpy.node import Node
+from rclpy.callback_groups import ReentrantCallbackGroup
 from std_srvs.srv import Trigger
-from geometry_msgs.msg import Twist
-from gazebo_msgs.srv import SetEntityState
-from gazebo_msgs.msg import EntityState, ModelStates
+from gazebo_msgs.msg import ModelStates
 from tf2_ros import TransformException, Buffer, TransformListener
+from linkattacher_msgs.srv import AttachLink, DetachLink
 import math
+import time
 
 
 # 物料块参数
 BOX_SIZE = 0.06
 BOX_HALF = BOX_SIZE / 2  # 0.03
 
-# 吸盘 tip 到箱子中心的 z 偏移
-# tip 在箱子顶部齐平，箱子中心在顶部下方 BOX_HALF
-TIP_TO_BOX_CENTER_Z = BOX_HALF  # 0.03
-
-# 吸附判断阈值（3D 接触条件）
-ATTACH_XY_THRESHOLD = 0.025  # xy 距离 25mm
-ATTACH_Z_THRESHOLD = 0.015   # z 误差 15mm
-
-# 跟随更新频率（Hz）- 越高越稳定，但占用更多 CPU
-FOLLOW_RATE_HZ = 50
+# 吸附判断阈值（3D 接触条件，收紧）
+ATTACH_XY_THRESHOLD = 0.06  # xy 距离 60mm（box 尺寸 60mm，允许一定偏移）
+ATTACH_Z_THRESHOLD = 0.02  # z 误差 20mm
 
 
 class SuctionController(Node):
@@ -47,32 +42,61 @@ class SuctionController(Node):
         self.suction_active = False
         self.attached_model = None
 
+        # Gazebo link attacher 参数
+        # robot_model_name: Gazebo 中机器人模型的名称，可用 gz model --list 查看
+        self.declare_parameter('robot_model_name', 'aubo')
+        # robot_link_name: 必须是 Gazebo 物理引擎中实际存在的 link
+        #   suction_cup_link 和 suction_tip_link 通过 fixed joint 连接到 wrist3_Link，
+        #   Gazebo 物理引擎会将其合并到父 link，因此使用 wrist3_Link
+        self.declare_parameter('robot_link_name', 'wrist3_Link')
+        # box_link_name: Gazebo 中物料块的 link 名称（world 文件中 <link name="link">）
+        self.declare_parameter('box_link_name', 'link')
+
+        self.robot_model_name = self.get_parameter('robot_model_name').value
+        self.robot_link_name = self.get_parameter('robot_link_name').value
+        self.box_link_name = self.get_parameter('box_link_name').value
+
         # TF buffer for getting suction tip position
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        # Gazebo SetEntityState client (用于更新 box 位置)
-        self.set_state_client = self.create_client(
-            SetEntityState, '/set_entity_state')
+        # 关键：使用 ReentrantCallbackGroup 让 service callback 和 client callback
+        # 可以在不同线程并行执行。否则 attach_callback 运行时，
+        # link attacher client 的响应回调无法被处理，导致死锁。
+        self._client_cb_group = ReentrantCallbackGroup()
+        self._service_cb_group = ReentrantCallbackGroup()
 
-        # 订阅 Gazebo model_states 话题获取 box 位置（避免服务调用死锁）
+        # IFRA LinkAttacher clients
+        # 服务名由 IFRA Gazebo 插件注册，默认为 ATTACHLINK / DETACHLINK
+        # 实际全名取决于 Gazebo 节点命名空间，可用 ros2 service list 查看
+        self.attach_client = self.create_client(
+            AttachLink, 'ATTACHLINK', callback_group=self._client_cb_group)
+        self.detach_client = self.create_client(
+            DetachLink, 'DETACHLINK', callback_group=self._client_cb_group)
+
+        # 订阅 Gazebo model_states 话题获取 box 位置
         self._box_positions = {}  # {model_name: (x, y, z)}
         self._model_states_sub = self.create_subscription(
             ModelStates, '/model_states', self._model_states_callback, 1)
 
-        # 服务端
+        # 服务端（外部接口不变）
         self.attach_srv = self.create_service(
-            Trigger, '/suction/attach', self.attach_callback)
+            Trigger, '/suction/attach', self.attach_callback,
+            callback_group=self._service_cb_group)
         self.detach_srv = self.create_service(
-            Trigger, '/suction/detach', self.detach_callback)
-
-        # 吸盘跟随定时器（attach 后启动，detach 后停止）
-        self.follow_timer = None
+            Trigger, '/suction/detach', self.detach_callback,
+            callback_group=self._service_cb_group)
 
         # 等待服务可用
-        self.get_logger().info('Suction controller initialized, waiting for Gazebo services...')
-        self.set_state_client.wait_for_service(timeout_sec=10.0)
-        self.get_logger().info('Gazebo services ready!')
+        self.get_logger().info(
+            'Suction controller initialized (IFRA LinkAttacher mode), '
+            'waiting for link attacher services...')
+        self.attach_client.wait_for_service(timeout_sec=10.0)
+        self.detach_client.wait_for_service(timeout_sec=10.0)
+        self.get_logger().info(
+            f'IFRA LinkAttacher services ready! '
+            f'robot={self.robot_model_name}/{self.robot_link_name}, '
+            f'box_link={self.box_link_name}')
 
     def _model_states_callback(self, msg):
         """订阅 /model_states 话题，缓存 box 位置"""
@@ -93,12 +117,27 @@ class SuctionController(Node):
         except TransformException:
             return None
 
+    def _wait_for_future(self, future, timeout_sec=5.0):
+        """在 service callback 中安全等待 future 完成
+
+        使用轮询 future.done() 的方式等待。
+        ReentrantCallbackGroup + MultiThreadedExecutor 保证
+        client 的响应回调可以在其他线程中被处理。
+        """
+        start = time.time()
+        while not future.done() and (time.time() - start) < timeout_sec:
+            time.sleep(0.05)
+        if future.done():
+            return future.result()
+        return None
+
     def attach_callback(self, request, response):
         """处理 /suction/attach 服务请求
 
         1. 查找最近的 box（3D 接触条件）
-        2. 绑定成功后启动高频跟随定时器（等效重力=0）
+        2. 调用 IFRA LinkAttacher 创建 fixed joint
         """
+        self.get_logger().info('>>> attach_callback ENTERED <<<')
         if self.suction_active:
             response.success = False
             response.message = f'already attached to {self.attached_model}'
@@ -106,11 +145,15 @@ class SuctionController(Node):
 
         tip_pos = self.get_tip_position()
         if tip_pos is None:
+            self.get_logger().warn('attach: cannot get suction_tip_link TF')
             response.success = False
             response.message = 'cannot get suction_tip_link TF'
             return response
 
         tip_x, tip_y, tip_z = tip_pos
+        self.get_logger().info(
+            f'attach: tip=({tip_x:.4f},{tip_y:.4f},{tip_z:.4f}), '
+            f'boxes={list(self._box_positions.keys())}')
 
         if not self._box_positions:
             response.success = False
@@ -124,9 +167,12 @@ class SuctionController(Node):
 
         for model_name, (bx, by, bz) in self._box_positions.items():
             xy_dist = math.sqrt((tip_x - bx)**2 + (tip_y - by)**2)
-            # tip_z 应该在 box 顶部附近
-            # box_top = bz + BOX_HALF（bz 是 box 中心 z）
             z_error = tip_z - (bz + BOX_HALF)
+
+            # 调试：输出每个 box 的位置和距离
+            self.get_logger().info(
+                f'  {model_name}: pos=({bx:.4f},{by:.4f},{bz:.4f}) '
+                f'xy_dist={xy_dist:.4f} z_err={z_error:.4f}')
 
             if xy_dist < ATTACH_XY_THRESHOLD and abs(z_error) < ATTACH_Z_THRESHOLD:
                 if xy_dist < best_xy_dist:
@@ -155,25 +201,46 @@ class SuctionController(Node):
                     f'tip=({tip_x:.3f},{tip_y:.3f},{tip_z:.3f})')
             else:
                 response.message = 'no box found near suction tip'
+            self.get_logger().warn(f'attach FAILED: {response.message}')
+            return response
+
+        # 调用 IFRA LinkAttacher 创建 fixed joint
+        req = AttachLink.Request()
+        req.model1_name = self.robot_model_name
+        req.link1_name = self.robot_link_name
+        req.model2_name = best_model
+        req.link2_name = self.box_link_name
+
+        self.get_logger().info(
+            f'attach: calling ATTACHLINK: '
+            f'{self.robot_model_name}/{self.robot_link_name} <-> '
+            f'{best_model}/{self.box_link_name}')
+
+        future = self.attach_client.call_async(req)
+        result = self._wait_for_future(future, timeout_sec=5.0)
+
+        if result is None:
+            response.success = False
+            response.message = 'IFRA LinkAttacher ATTACHLINK service call timed out'
+            self.get_logger().error(response.message)
+            return response
+
+        if not result.success:
+            response.success = False
+            response.message = (
+                f'IFRA LinkAttacher attach failed: {result.message}')
+            self.get_logger().error(response.message)
             return response
 
         # 绑定成功
         self.attached_model = best_model
         self.suction_active = True
 
-        # 立即执行一次位置同步，确保 box 瞬间跳到 tip 下方
-        self._force_box_to_tip()
-
-        # 启动高频跟随定时器（等效重力=0）
-        # 50Hz 更新：每帧强制 box 位置 = tip 下方，twist=0
-        # 物理引擎的重力加速度在每帧被覆盖，box 不会下落或振荡
-        period = 1.0 / FOLLOW_RATE_HZ
-        self.follow_timer = self.create_timer(period, self._follow_tip)
-
         self.get_logger().info(
-            f'Suction ON - attached to {best_model} '
+            f'Suction ON - attached to {best_model} via fixed_joint '
             f'(xy_dist={best_xy_dist:.4f}m, z_error={best_z_error:.4f}m) '
-            f'gravity=0 (following at {FOLLOW_RATE_HZ}Hz)')
+            f'[{self.robot_model_name}/{self.robot_link_name} <-> '
+            f'{best_model}/{self.box_link_name}]')
 
         response.success = True
         response.message = (
@@ -184,7 +251,7 @@ class SuctionController(Node):
     def detach_callback(self, request, response):
         """处理 /suction/detach 服务请求
 
-        停止跟随更新 → box 恢复受重力影响 → 自然落到地面
+        调用 IFRA LinkAttacher 删除 fixed joint → box 恢复自由体 → 受重力落到地面
         """
         if not self.suction_active:
             response.success = True
@@ -193,83 +260,48 @@ class SuctionController(Node):
 
         model_name = self.attached_model
 
-        # 停止跟随定时器 → box 恢复重力
-        if self.follow_timer is not None:
-            self.destroy_timer(self.follow_timer)
-            self.follow_timer = None
+        # 调用 IFRA LinkAttacher 删除 fixed joint
+        req = DetachLink.Request()
+        req.model1_name = self.robot_model_name
+        req.link1_name = self.robot_link_name
+        req.model2_name = model_name
+        req.link2_name = self.box_link_name
+
+        self.get_logger().info(
+            f'detach: calling DETACHLINK: '
+            f'{self.robot_model_name}/{self.robot_link_name} <-> '
+            f'{model_name}/{self.box_link_name}')
+
+        future = self.detach_client.call_async(req)
+        result = self._wait_for_future(future, timeout_sec=5.0)
+
+        if result is None:
+            self.get_logger().warn(
+                'IFRA LinkAttacher DETACHLINK service call timed out')
+        elif not result.success:
+            self.get_logger().warn(
+                f'IFRA LinkAttacher detach failed: {result.message}')
 
         self.suction_active = False
         self.attached_model = None
 
         self.get_logger().info(
-            f'Suction OFF - released {model_name}, gravity restored')
+            f'Suction OFF - released {model_name} via fixed_joint detach '
+            f'(gravity restored)')
 
         response.success = True
         response.message = f'detached {model_name}, gravity restored'
         return response
 
-    def _force_box_to_tip(self):
-        """立即将 box 强制移动到吸盘 tip 正下方（单次同步调用）"""
-        if not self.suction_active or self.attached_model is None:
-            return
-
-        tip_pos = self.get_tip_position()
-        if tip_pos is None:
-            return
-
-        tip_x, tip_y, tip_z = tip_pos
-
-        new_state = EntityState()
-        new_state.name = self.attached_model
-        new_state.pose.position.x = tip_x
-        new_state.pose.position.y = tip_y
-        new_state.pose.position.z = tip_z - TIP_TO_BOX_CENTER_Z
-        new_state.pose.orientation.w = 1.0
-        new_state.reference_frame = 'world'
-        # twist=0: 抵消重力加速度，防止 box 振荡
-        new_state.twist = Twist()
-
-        req = SetEntityState.Request()
-        req.state = new_state
-        future = self.set_state_client.call_async(req)
-        # 同步等待确保立即生效
-        rclpy.spin_until_future_complete(self, future, timeout_sec=1.0)
-
-    def _follow_tip(self):
-        """高频跟随定时器回调：强制 box 位置跟随吸盘 tip
-
-        每帧设置 box 位置 = tip 下方 + twist=0
-        物理引擎的重力在下一帧被覆盖 → 等效于重力=0
-        """
-        if not self.suction_active or self.attached_model is None:
-            return
-
-        tip_pos = self.get_tip_position()
-        if tip_pos is None:
-            return
-
-        tip_x, tip_y, tip_z = tip_pos
-
-        new_state = EntityState()
-        new_state.name = self.attached_model
-        new_state.pose.position.x = tip_x
-        new_state.pose.position.y = tip_y
-        new_state.pose.position.z = tip_z - TIP_TO_BOX_CENTER_Z
-        new_state.pose.orientation.w = 1.0
-        new_state.reference_frame = 'world'
-        # twist=0: 每帧清零速度，抵消重力加速度
-        new_state.twist = Twist()
-
-        req = SetEntityState.Request()
-        req.state = new_state
-        # fire-and-forget：50Hz 更新足够稳定，不需要等待结果
-        self.set_state_client.call_async(req)
-
 
 def main(args=None):
     rclpy.init(args=args)
     node = SuctionController()
-    rclpy.spin(node)
+    # 必须使用 MultiThreadedExecutor，因为 service callback 内部
+    # 需要调用 link attacher 服务并阻塞等待响应
+    executor = rclpy.executors.MultiThreadedExecutor()
+    executor.add_node(node)
+    executor.spin()
     node.destroy_node()
     rclpy.shutdown()
 

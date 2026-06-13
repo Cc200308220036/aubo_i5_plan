@@ -1,0 +1,315 @@
+// ============================================================
+// Aubo i5 2×2 码垛任务 — 系统逻辑流程图（可编辑 DOT 源文件）
+// 渲染命令: dot -Tsvg palletizing_flowchart.gv -o palletizing_flowchart.svg
+//         dot -Tpdf palletizing_flowchart.gv -o palletizing_flowchart.pdf
+// ============================================================
+
+digraph palletizing_flowchart {
+    // --- 全局设置 ---
+    rankdir=TB;
+    fontname="Arial";
+    fontsize=10;
+    bgcolor="white";
+    nodesep=0.40;
+    ranksep=0.55;
+    compound=true;
+    newrank=true;
+
+    // 节点默认样式
+    node [fontname="Arial", fontsize=8, shape=box, style=filled, penwidth=0.8];
+
+    // 边默认样式
+    edge [fontname="Arial", fontsize=7, penwidth=0.8, color="#444444"];
+
+    // ============================================================
+    // 图例
+    // ============================================================
+    subgraph cluster_legend {
+        label="图例";
+        style=filled;
+        fillcolor="#FAFAFA";
+        color="#999999";
+        penwidth=0.6;
+        fontsize=7;
+        rank=sink;
+
+        leg_topic [label="Topic 话题\n(单向发布/订阅)", shape=oval, fillcolor="#E3F2FD", color="#1565C0", fontsize=6, width=1.5, height=0.5];
+        leg_service [label="Service 服务\n(请求/响应)", shape=cds, fillcolor="#FFF3E0", color="#E65100", fontsize=6, width=1.5, height=0.5];
+        leg_action [label="Action 动作\n(异步执行+反馈)", shape=hexagon, fillcolor="#F3E5F5", color="#7B1FA2", fontsize=6, width=1.5, height=0.5];
+        leg_tf [label="TF 坐标变换\n(位姿查询)", shape=component, fillcolor="#E8F5E9", color="#2E7D32", fontsize=6, width=1.5, height=0.5];
+        leg_gazebo [label="Gazebo 服务\n(仿真引擎接口)", shape=doubleoctagon, fillcolor="#FFEBEE", color="#C62828", fontsize=6, width=1.5, height=0.5];
+
+        leg_topic -> leg_service -> leg_action -> leg_tf -> leg_gazebo [style=invis];
+    }
+
+    // ============================================================
+    // 第一层：终端启动层
+    // ============================================================
+    subgraph cluster_launch {
+        label="启动层 (4 终端依次启动)";
+        style=filled;
+        fillcolor="#ECEFF1";
+        color="#607D8B";
+        penwidth=0.8;
+        fontsize=9;
+
+        t2 [label="终端2\npalletizing.launch.py\n(Gazebo 仿真)", fillcolor="#CFD8DC", color="#455A64", width=2.5];
+        t3 [label="终端3\naubo_moveit.launch.py\n(MoveIt2 运动规划)", fillcolor="#CFD8DC", color="#455A64", width=2.5];
+        t4 [label="终端4\npalletizing.launch.py\n(码垛任务节点)", fillcolor="#CFD8DC", color="#455A64", width=2.5];
+    }
+
+    // ============================================================
+    // 第二层：Gazebo 11 仿真环境
+    // ============================================================
+    subgraph cluster_gazebo {
+        label="Gazebo 11 仿真环境 (palletizing.world)";
+        style=filled;
+        fillcolor="#FFF8E1";
+        color="#F9A825";
+        penwidth=1.0;
+        fontsize=10;
+
+        // 机械臂模型
+        aubo [label="Aubo i5 六轴机械臂\n关节: shoulder_joint … wrist3_joint", fillcolor="#FFF9C4", color="#F57F17", width=2.8];
+
+        // 物料块
+        subgraph cluster_boxes {
+            label="物料块 (6cm 立方体, static=false)";
+            style=filled;
+            fillcolor="#FFFDE7";
+            color="#FBC02D";
+            fontsize=8;
+            box1 [label="box_1", fillcolor="#FFF9C4", width=1.0];
+            box2 [label="box_2", fillcolor="#FFF9C4", width=1.0];
+            box3 [label="box_3", fillcolor="#FFF9C4", width=1.0];
+            box4 [label="box_4", fillcolor="#FFF9C4", width=1.0];
+        }
+
+        // IFRA LinkAttacher 插件
+        ifra [label="IFRA LinkAttacher 插件\nlibgazebo_link_attacher.so\n服务: ATTACHLINK / DETACHLINK\n(全局变量 IsAttached, 一次一个)", fillcolor="#FFCC80", color="#E65100", width=3.0];
+
+        // ros2_control
+        subgraph cluster_ros2control {
+            label="ros2_control (Gazebo Hardware Interface)";
+            style=filled;
+            fillcolor="#FFECB3";
+            color="#FF8F00";
+            fontsize=8;
+            jtc [label="joint_trajectory_controller\n接收轨迹 → 执行关节运动", fillcolor="#FFE082", width=2.5];
+            jsb [label="joint_state_broadcaster\n发布 /joint_states", fillcolor="#FFE082", width=2.5];
+        }
+    }
+
+    // ============================================================
+    // 第三层：MoveIt2 运动规划
+    // ============================================================
+    subgraph cluster_moveit {
+        label="MoveIt2 move_group (aubo_moveit.launch.py)";
+        style=filled;
+        fillcolor="#E8EAF6";
+        color="#3F51B5";
+        penwidth=1.0;
+        fontsize=10;
+
+        move_group [label="move_group 核心", fillcolor="#C5CAE9", width=2.0, height=0.6];
+
+        subgraph cluster_planning {
+            label="运动规划组件";
+            style=filled;
+            fillcolor="#E8EAF6";
+            color="#5C6BC0";
+            fontsize=8;
+            ompl [label="OMPL 规划器\nRRTConnect (PRE_GRASP)\nRRTstar (GO_HOME)\n参数: planning_time, attempts", fillcolor="#9FA8DA", width=2.8];
+            cartesian [label="笛卡尔路径服务\n/compute_cartesian_path\n(GET_CARTESIAN_PATH)\n⏺ GRASP/LIFT/PRE_PLACE\n  PLACE/RETREAT\n⏺ 插值步长 5mm\n⏺ Fraction ≥ 0.90", fillcolor="#9FA8DA", width=2.8];
+            exectraj [label="轨迹执行 Action\n/execute_trajectory\n(EXECUTE_TRAJECTORY)", fillcolor="#9FA8DA", width=2.8];
+            kdl [label="KDL 运动学求解器\n(IK: 位姿→关节角)", fillcolor="#9FA8DA", width=2.5];
+            scene [label="Planning Scene\n⏺ 地面碰撞体 (2m×2m)\n⏺ 物料块碰撞体 (6cm³)\n⏺ Attached Object 管理\n⏺ /apply_planning_scene", fillcolor="#9FA8DA", width=2.8];
+        }
+    }
+
+    // ============================================================
+    // 第四层：码垛 ROS2 节点
+    // ============================================================
+    subgraph cluster_nodes {
+        label="码垛 ROS2 节点 (aubo_palletizing)";
+        style=filled;
+        fillcolor="#E8F5E9";
+        color="#43A047";
+        penwidth=1.2;
+        fontsize=10;
+
+        // 码垛任务节点 — 状态机
+        palletizing [label="palletizing_task_node\n(码垛状态机主节点)", fillcolor="#A5D6A7", color="#2E7D32", width=3.5, height=0.8];
+
+        // 状态机内部流程
+        subgraph cluster_statemachine {
+            label="状态机流程 (每块物料循环)";
+            style=filled;
+            fillcolor="#C8E6C9";
+            color="#66BB6A";
+            fontsize=9;
+
+            // 定义状态节点
+            s_home [label="GO_HOME\n(仅首次)\nOMPL关节空间", fillcolor="#81C784", width=1.3];
+            s_pgrasp [label="PRE_GRASP\n块1: RRTConnect\n块2+: Cartesian过渡\n→ z=0.14", fillcolor="#81C784", width=1.3];
+            s_grasp [label="GRASP\n笛卡尔直线↓\n→ z=0.065\n禁止OMPL回退", fillcolor="#81C784", width=1.3];
+            s_attach [label="ATTACH\n① SetEntityState对齐\n② /suction/attach\n③ Planning Scene", fillcolor="#A5D6A7", width=1.4];
+            s_lift [label="LIFT\n笛卡尔直线↑\n→ z=0.18\nOMPL回退允许", fillcolor="#81C784", width=1.3];
+            s_pplace [label="PRE_PLACE\nCartesian安全过渡\n→ z=0.14\nOMPL回退允许", fillcolor="#81C784", width=1.4];
+            s_place [label="PLACE\n笛卡尔直线↓\n→ z=0.065\n禁止OMPL回退", fillcolor="#81C784", width=1.3];
+            s_detach [label="DETACH\n① SetEntityState放置\n② /suction/detach\n③ SetEntityState重定位\n④ GetEntityState验证\n⑤ Planning Scene更新", fillcolor="#A5D6A7", width=1.6];
+            s_retreat [label="RETREAT\n笛卡尔直线↑\n→ SAFE_TRANSIT_Z\nOMPL回退允许", fillcolor="#81C784", width=1.4];
+            s_done [label="DONE\n4块放置完成", fillcolor="#C8E6C9", color="#66BB6A", width=1.3];
+
+            // 状态转换
+            s_home -> s_pgrasp [label="首个循环"];
+            s_pgrasp -> s_grasp;
+            s_grasp -> s_attach;
+            s_attach -> s_lift [label="延迟1秒\n等待稳定"];
+            s_lift -> s_pplace;
+            s_pplace -> s_place;
+            s_place -> s_detach;
+            s_detach -> s_retreat;
+            s_retreat -> s_pgrasp [label="下一块\n(跳过HOME)"];
+            s_retreat -> s_done [label="第4块完成"];
+
+            // 失败处理
+            s_fail [label="失败处理\n重试3次 → 紧急DETACH\n→ 跳过当前块", fillcolor="#FFCDD2", color="#C62828", width=1.5, shape=box, style="filled,dashed"];
+            s_grasp -> s_fail [style=dashed, color="#C62828", label="TCP不到位"];
+            s_attach -> s_fail [style=dashed, color="#C62828", label="吸附失败"];
+            s_place -> s_fail [style=dashed, color="#C62828", label="放置失败"];
+        }
+
+        // 吸盘控制节点
+        suction [label="suction_controller_node\n(IFRA fixed joint 管理)\n\n服务端:\n⏺ /suction/attach (Trigger)\n⏺ /suction/detach (Trigger)\n\n订阅:\n⏺ /model_states (box位置缓存)\n\nTF查询:\n⏺ suction_tip_link 位姿", fillcolor="#A5D6A7", color="#2E7D32", width=3.5];
+    }
+
+    // TF 树 (独立的)
+    tf_tree [label="TF 坐标变换树\nworld → base_link → shoulder_Link → upperArm_Link\n→ foreArm_Link → wrist1_Link → wrist2_Link\n→ wrist3_Link → ee_link → suction_cup_link\n→ suction_tip_link (TCP端点)", shape=note, fillcolor="#C8E6C9", color="#388E3C", width=3.5];
+
+    // ============================================================
+    // 第五层：Gazebo 服务接口 (跨层调用)
+    // ============================================================
+    subgraph cluster_gazebo_srv {
+        label="Gazebo 仿真服务接口";
+        style=filled;
+        fillcolor="#FFEBEE";
+        color="#E53935";
+        penwidth=0.8;
+        fontsize=9;
+
+        set_entity [label="/set_entity_state\n(SetEntityState)\n设置模型位姿", shape=doubleoctagon, fillcolor="#FFCDD2", color="#C62828", width=2.0];
+        get_entity [label="/get_entity_state\n(GetEntityState)\n查询模型位姿", shape=doubleoctagon, fillcolor="#FFCDD2", color="#C62828", width=2.0];
+    }
+
+    // ============================================================
+    // 连接线 — 启动层到各组件
+    // ============================================================
+    t2 -> aubo [style=dotted, color="#607D8B", label="加载机械臂模型"];
+    t2 -> box1 [style=dotted, color="#607D8B"];
+    t2 -> ifra [style=dotted, color="#607D8B", label="加载插件"];
+    t3 -> move_group [style=dotted, color="#607D8B", label="启动 move_group"];
+    t4 -> palletizing [style=dotted, color="#607D8B", label="启动节点"];
+    t4 -> suction [style=dotted, color="#607D8B"];
+
+    // ============================================================
+    // 连接线 — Topic (蓝色椭圆边)
+    // ============================================================
+    // Gazebo → ros2_control → MoveIt2
+    jsb -> move_group [color="#1565C0", style="bold", label="/joint_states\n(JointState)"];
+    jsb -> palletizing [color="#1565C0", style="bold", label="/joint_states\n(JointState)", constraint=false];
+
+    // Gazebo model_states → suction_controller
+    box1 -> suction [color="#1565C0", style=bold, label="/model_states\n(ModelStates)\nbox_1~4 位置缓存", lhead=cluster_nodes];
+
+    // 状态发布
+    palletizing -> palletizing [color="#1565C0", style=bold, label="/palletizing/state\n(String)"];
+
+    // ============================================================
+    // 连接线 — Service (橙色CDS边)
+    // ============================================================
+
+    // palletizing_task → suction_controller: attach/detach
+    palletizing -> suction [color="#E65100", style="bold", label="/suction/attach (Trigger)\n请求: 绑定最近box\n响应: success + attached_model\n/suction/detach (Trigger)\n请求: 解绑当前box\n响应: success"];
+
+    // palletizing_task → MoveIt2: compute_cartesian_path
+    palletizing -> cartesian [color="#E65100", style="bold", label="/compute_cartesian_path\n(GetCartesianPath)\n请求: waypoints[], max_step, jump_thresh\n响应: fraction, solution trajectory"];
+
+    // palletizing_task → MoveIt2: apply_planning_scene
+    palletizing -> scene [color="#E65100", style="bold", label="/apply_planning_scene\n(ApplyPlanningScene)\n请求: PlanningScene (is_diff=true)\n  • 添加/移除 CollisionObject\n  • 添加/移除 AttachedObject\n响应: success"];
+
+    // palletizing_task → Gazebo: set_entity_state
+    palletizing -> set_entity [color="#C62828", style="bold", label="SetEntityState 调用\n(ATTACH前对齐 + DETACH放置)", lhead=cluster_gazebo_srv];
+
+    // palletizing_task → Gazebo: get_entity_state
+    palletizing -> get_entity [color="#C62828", style="bold", label="GetEntityState 调用\n(DETACH后验证位置)", lhead=cluster_gazebo_srv];
+
+    // suction_controller → Gazebo (IFRA LinkAttacher)
+    suction -> ifra [color="#E65100", style="bold", label="ATTACHLINK\n(AttachLink)\n创建 fixed joint:\naubo/wrist3_Link ↔ box_i/link\n\nDETACHLINK\n(DetachLink)\n删除 fixed joint"];
+
+    // ============================================================
+    // 连接线 — Action (紫色六边形边)
+    // ============================================================
+    palletizing -> ompl [color="#7B1FA2", style="bold", label="/move_action\n(MoveGroup Action)\n发送: MotionPlanRequest\n  • goal_constraints (位姿/关节)\n  • planner_id (RRTConnect/RRTstar)\n  • planning_time, attempts\n返回: ExecuteTrajectory"];
+
+    palletizing -> exectraj [color="#7B1FA2", style="bold", label="/execute_trajectory\n(ExecuteTrajectory Action)\n发送: JointTrajectory\n返回: error_code\n  - 1=SUCCESS\n  - -4=INVALIDATED"];
+
+    // MoveIt2 → ros2_control 轨迹下发
+    move_group -> jtc [color="#1565C0", style="bold", label="follow_joint_trajectory\n(JointTrajectory)"];
+
+    // ============================================================
+    // 连接线 — TF 查询 (绿色组件边)
+    // ============================================================
+    tf_tree -> palletizing [color="#2E7D32", style="bold", label="lookup_transform\n查询 suction_tip_link\n在 base_link 下位姿\n(用于TCP到位检查)"];
+    tf_tree -> suction [color="#2E7D32", style="bold", label="lookup_transform\n查询 suction_tip_link\n在世界坐标下位姿\n(用于接触判断)"];
+
+    // ============================================================
+    // MoveIt2 内部连接
+    // ============================================================
+    move_group -> ompl [style=dashed, color="#5C6BC0", label="调用"];
+    move_group -> cartesian [style=dashed, color="#5C6BC0", label="调用"];
+    move_group -> exectraj [style=dashed, color="#5C6BC0", label="调用"];
+    move_group -> kdl [style=dashed, color="#5C6BC0", label="IK 求解"];
+    move_group -> scene [style=dashed, color="#5C6BC0", label="管理"];
+
+    // ============================================================
+    // palletizing_task_node 内部：状态机与外部接口的交互
+    // ============================================================
+
+    // 状态机各状态使用的规划方式
+    s_home -> ompl [style=dashed, color="#9E9E9E", lhead=cluster_moveit, minlen=2, label="MoveGroup Action\n(关节空间)"];
+    s_pgrasp -> ompl [style=dashed, color="#9E9E9E", lhead=cluster_moveit, minlen=2, label="块1: OMPL\n块2+: Cartesian"];
+    s_grasp -> cartesian [style=dashed, color="#9E9E9E", lhead=cluster_moveit, label="Cartesian"];
+    s_lift -> cartesian [style=dashed, color="#9E9E9E", lhead=cluster_moveit, label="Cartesian"];
+    s_pplace -> cartesian [style=dashed, color="#9E9E9E", lhead=cluster_moveit, label="Cartesian"];
+    s_place -> cartesian [style=dashed, color="#9E9E9E", lhead=cluster_moveit, label="Cartesian"];
+    s_retreat -> cartesian [style=dashed, color="#9E9E9E", lhead=cluster_moveit, label="Cartesian"];
+
+    // 状态机与 Planning Scene 交互
+    s_attach -> scene [style=dashed, color="#9E9E9E", lhead=cluster_moveit, label="添加 attached\ncollision object"];
+    s_detach -> scene [style=dashed, color="#9E9E9E", lhead=cluster_moveit, label="移除 attached\n→ 添加 world collision"];
+
+    // ATTACH 与 Gazebo 交互
+    s_attach -> set_entity [style=dashed, color="#C62828", lhead=cluster_gazebo_srv, label="对齐 box 到吸盘"];
+    s_attach -> suction [style=dashed, color="#E65100", label="/suction/attach"];
+
+    // DETACH 与 Gazebo 和 suction 交互
+    s_detach -> set_entity [style=dashed, color="#C62828", lhead=cluster_gazebo_srv, label="SetEntityState ×2\n(放置 + 重定位)"];
+    s_detach -> get_entity [style=dashed, color="#C62828", lhead=cluster_gazebo_srv, label="验证位姿"];
+    s_detach -> suction [style=dashed, color="#E65100", label="/suction/detach"];
+
+    // ============================================================
+    // 位置数据流 — pallet_positions.py 定义的静态数据
+    // ============================================================
+    positions [label="pallet_positions.py (静态数据定义)\n\nPick 区域:\n  box_1: (0.35, -0.20, 0.03)\n  box_2: (0.35, -0.10, 0.03)\n  box_3: (0.45, -0.20, 0.03)\n  box_4: (0.45, -0.10, 0.03)\n\nPlace 区域 (2×2):\n  box_1: (0.35,  0.15, 0.03)\n  box_2: (0.35,  0.21, 0.03)\n  box_3: (0.41,  0.15, 0.03)\n  box_4: (0.41,  0.21, 0.03)\n\n高度常量: PRE_GRASP_Z=0.14  GRASP_Z=0.065\n          LIFT_Z=0.18     PRE_PLACE_Z=0.14\n          PLACE_Z=0.065   SAFE_TRANSIT_Z=0.21\n\nTCP: suction_tip_link\n朝向: (1,0,0,0) RPY(180°,0°,0°)", shape=note, fillcolor="#E3F2FD", color="#1565C0", width=3.5];
+
+    positions -> palletizing [color="#1565C0", style=dashed, label="import 导入"];
+
+    // ============================================================
+    // 布局优化：强制层级
+    // ============================================================
+    { rank=same; t2; t3; t4; }
+    { rank=same; set_entity; get_entity; ifra; }
+    { rank=same; palletizing; suction; }
+    { rank=same; s_grasp; s_attach; s_lift; s_pplace; s_place; s_detach; s_retreat; }
+}

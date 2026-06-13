@@ -25,6 +25,14 @@ def launch_setup(context, *args, **kwargs):
         ],
     )
 
+    # Set GAZEBO_PLUGIN_PATH to include IFRA LinkAttacher plugin
+    gazebo_plugin_path = SetEnvironmentVariable(
+        name="GAZEBO_PLUGIN_PATH",
+        value=[
+            PathJoinSubstitution([FindPackageShare("ros2_linkattacher"), "..", "lib"]),
+        ],
+    )
+
     robot_type = LaunchConfiguration("robot_type")
 
     # Robot description
@@ -109,6 +117,7 @@ def launch_setup(context, *args, **kwargs):
 
     nodes_to_start = [
         gazebo_model_path,
+        gazebo_plugin_path,
         gazebo,
         robot_state_publisher_node,
         gazebo_spawn_robot,

@@ -24,6 +24,9 @@
       </ros>
     </plugin>
 
+    <!-- Gazebo ROS Link Attacher plugin for fixed joint attach/detach -->
+    <plugin name="gazebo_link_attacher" filename="libgazebo_link_attacher.so"/>
+
     <!--
       场景布局：机械臂base在地面(z=0)
       箱子尺寸：0.06 x 0.06 x 0.06 m
@@ -47,11 +50,11 @@
       <pose>0.35 -0.20 0.03 0 0 0</pose>
       <link name="link">
         <inertial>
-          <mass>0.1</mass>
+          <mass>1.0</mass>
           <inertia>
-            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
-            <iyy>0.00003</iyy><iyz>0</iyz>
-            <izz>0.00003</izz>
+            <ixx>0.0003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0003</iyy><iyz>0</iyz>
+            <izz>0.0003</izz>
           </inertia>
         </inertial>
         <collision name="collision">
@@ -76,11 +79,11 @@
       <pose>0.35 -0.10 0.03 0 0 0</pose>
       <link name="link">
         <inertial>
-          <mass>0.1</mass>
+          <mass>1.0</mass>
           <inertia>
-            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
-            <iyy>0.00003</iyy><iyz>0</iyz>
-            <izz>0.00003</izz>
+            <ixx>0.0003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0003</iyy><iyz>0</iyz>
+            <izz>0.0003</izz>
           </inertia>
         </inertial>
         <collision name="collision">
@@ -105,11 +108,11 @@
       <pose>0.45 -0.20 0.03 0 0 0</pose>
       <link name="link">
         <inertial>
-          <mass>0.1</mass>
+          <mass>1.0</mass>
           <inertia>
-            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
-            <iyy>0.00003</iyy><iyz>0</iyz>
-            <izz>0.00003</izz>
+            <ixx>0.0003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0003</iyy><iyz>0</iyz>
+            <izz>0.0003</izz>
           </inertia>
         </inertial>
         <collision name="collision">
@@ -134,11 +137,11 @@
       <pose>0.45 -0.10 0.03 0 0 0</pose>
       <link name="link">
         <inertial>
-          <mass>0.1</mass>
+          <mass>1.0</mass>
           <inertia>
-            <ixx>0.00003</ixx><ixy>0</ixy><ixz>0</ixz>
-            <iyy>0.00003</iyy><iyz>0</iyz>
-            <izz>0.00003</izz>
+            <ixx>0.0003</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.0003</iyy><iyz>0</iyz>
+            <izz>0.0003</izz>
           </inertia>
         </inertial>
         <collision name="collision">

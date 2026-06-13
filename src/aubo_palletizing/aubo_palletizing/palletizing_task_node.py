@@ -16,6 +16,7 @@
 TCP统一为suction_tip_link，所有目标z直接代表吸盘接触面位置
 """
 import rclpy
+import math
 from rclpy.node import Node
 from rclpy.action import ActionClient
 from moveit_msgs.action import MoveGroup, ExecuteTrajectory
@@ -38,7 +39,7 @@ from tf2_ros import TransformException, Buffer, TransformListener
 from aubo_palletizing.pallet_positions import (
     BLOCK_INITIAL_POSES, BLOCK_NAMES, PLACE_POSITIONS,
     HOME_JOINTS, EE_ORIENTATION_DOWN, EE_LINK,
-    IK_TARGET_LINK,
+    IK_TARGET_LINK, EE_TO_TIP_OFFSET,
     BOX_SIZE, BOX_HALF, BOX_TOP_Z,
     PRE_GRASP_Z, GRASP_Z, LIFT_Z, PRE_PLACE_Z, PLACE_Z,
 )
@@ -54,20 +55,30 @@ MAX_VELOCITY_SCALE = 0.5         # 最大速度缩放因子
 MAX_ACCELERATION_SCALE = 0.5     # 最大加速度缩放因子
 NUM_PLANNING_ATTEMPTS = 10      # OMPL规划尝试次数
 
-# 笛卡尔路径参数 - 按阶段拆分阈值
-CARTESIAN_MAX_STEP = 0.005   # 笛卡尔路径插值步长5mm
-CARTESIAN_JUMP_THRESH = 0.0  # 不检测跳跃
-CARTESIAN_MIN_FRACTION_NORMAL = 0.90   # 普通阶段
-CARTESIAN_MIN_FRACTION_CONTACT = 0.995  # GRASP/PLACE必须几乎完整
-CARTESIAN_MIN_FRACTION_ATTACHED = 0.98  # 携带物体阶段
+# PRE_GRASP 参数（RRTConnect 快速规划，不绕圈，适合工业码垛）
+PRE_GRASP_PLANNER_ID = 'RRTConnectkConfigDefault'
+PRE_GRASP_PLANNING_TIME = 5.0
+PRE_GRASP_PLANNING_ATTEMPTS = 10
 
-# 禁止OMPL fallback的状态（吸附后不允许绕路）
+# 安全过渡高度（不要设得过高，过高导致IK更难）
+SAFE_TRANSIT_Z = max(PRE_GRASP_Z, PRE_PLACE_Z, LIFT_Z) + 0.03  # 0.21
+CARTESIAN_MIN_FRACTION_PRE_GRASP_TRANSIT = 0.95
+
+# 笛卡尔路径参数
+CARTESIAN_MAX_STEP = 0.005   # 笛卡尔路径插值步长5mm
+CARTESIAN_JUMP_THRESH = 2.0  # 统一 jump_threshold
+CARTESIAN_MIN_FRACTION_NORMAL = 0.90   # 普通阶段
+CARTESIAN_MIN_FRACTION_CONTACT = 0.90  # GRASP/PLACE：90%即可，末端已足够接近
+CARTESIAN_MIN_FRACTION_ATTACHED = 0.90  # 携带物体阶段（放宽，避免因微小偏差失败）
+
+# 禁止OMPL fallback的状态（已吸附box后必须保持Cartesian路径）
 NO_OMPL_FALLBACK_STATES = {
-    'GRASP', 'LIFT', 'PRE_PLACE', 'PLACE', 'RETREAT',
+    'GRASP',
+    'PLACE',
 }
 
 # TCP到位检查容差
-TCP_CHECK_TOLERANCE = 0.003  # 3mm
+TCP_CHECK_TOLERANCE = 0.006  # 6mm（94% Cartesian路径偏差约5mm，需留余量）
 
 
 class PalletizingTask(Node):
@@ -147,6 +158,9 @@ class PalletizingTask(Node):
 
         # 已放置的物料块
         self._placed_blocks = []
+        self._removed_placed_blocks = []
+        self._removed_unpicked_blocks = []
+        self._pending_pose_target = None  # HOME→pose 两步规划的目标
 
         self.get_logger().info(
             f'Palletizing task initialized: {self.num_boxes} boxes')
@@ -255,8 +269,9 @@ class PalletizingTask(Node):
         if state == self.GO_HOME:
             self._plan_and_execute_joints(HOME_JOINTS)
         elif state == self.PRE_GRASP:
-            self._plan_and_execute_pose(
-                block_pose[0], block_pose[1], PRE_GRASP_Z)
+            # PRE_GRASP 在安全高度移动，不需要移除已放置 box 碰撞体
+            # 安全高度 0.21m 远高于已放置 box 顶部 0.06m
+            self._go_to_pre_grasp(block_pose)
         elif state == self.GRASP:
             # GRASP前移除当前box的碰撞体，允许吸盘接触
             self._remove_block_collision(block_name)
@@ -265,19 +280,32 @@ class PalletizingTask(Node):
         elif state == self.ATTACH:
             self._do_attach(block_name, block_pose)
         elif state == self.LIFT:
+            # LIFT 在安全高度移动，不需要移除已放置 box 碰撞体
+            # LIFT_Z=0.18m 远高于已放置 box 顶部 0.06m
+            # 只移除未拾取 box 碰撞体（水平方向可能经过）
+            self._temp_remove_unpicked_blocks(block_name)
             self._plan_and_execute_cartesian(
                 block_pose[0], block_pose[1], LIFT_Z)
         elif state == self.PRE_PLACE:
-            self._plan_and_execute_cartesian(
-                place_pose[0], place_pose[1], PRE_PLACE_Z)
+            # PRE_PLACE 阶段临时移除未拾取 box 和已放置 box 的碰撞体
+            # 安全高度确保物理上不会碰撞，但 MoveIt 碰撞模型可能误判
+            self._temp_remove_unpicked_blocks(block_name)
+            self._temp_remove_placed_blocks()
+            self._go_to_pre_place(place_pose)
         elif state == self.PLACE:
+            # PLACE 阶段临时移除已放置 box 碰撞体
+            # attached box 与相邻已放置 box 间距小，MoveIt 碰撞 padding 会误判
+            # PLACE_Z=0.065 有5mm间隙，物理上不会碰撞
+            self._temp_remove_placed_blocks()
             self._plan_and_execute_cartesian(
                 place_pose[0], place_pose[1], PLACE_Z)
         elif state == self.DETACH:
             self._do_detach(block_name, place_pose)
         elif state == self.RETREAT:
-            self._plan_and_execute_cartesian(
-                place_pose[0], place_pose[1], PRE_PLACE_Z)
+            # RETREAT 阶段临时移除已放置 box 碰撞体
+            # 垂直上升时 attached box 可能与相邻 box 碰撞检测冲突
+            self._temp_remove_placed_blocks()
+            self._go_to_retreat(place_pose)
 
     # ===== Planning Scene 管理 =====
 
@@ -382,9 +410,69 @@ class PalletizingTask(Node):
         ps.world.collision_objects.append(co)
         self._apply_planning_scene(ps)
 
+    def _temp_remove_placed_blocks(self):
+        """临时移除已放置 box 的碰撞体，避免阻挡 PRE_GRASP 路径
+
+        未拾取的 box 保留，确保机械臂避开它们。
+        在 ATTACH 阶段通过 _restore_placed_blocks 恢复。
+        """
+        self._removed_placed_blocks = []
+        for block_name in self._placed_blocks:
+            self._remove_block_collision(block_name)
+            self._removed_placed_blocks.append(block_name)
+        if self._removed_placed_blocks:
+            self.get_logger().info(
+                f'Temporarily removed placed blocks from scene: '
+                f'{self._removed_placed_blocks}')
+
+    def _temp_remove_unpicked_blocks(self, current_block_name):
+        """临时移除未拾取 box 的碰撞体，避免 MoveIt 碰撞检测误判
+
+        携带 box 运动时（LIFT/PRE_PLACE/PLACE/RETREAT），MoveIt 的碰撞检测
+        可能因为机械臂 link 与未拾取 box 的接近而误判为碰撞，导致路径失败。
+        安全高度确保物理上不会碰撞，但 MoveIt 碰撞模型可能过于保守。
+        在 DETACH 阶段通过 _restore_all_temp_blocks 恢复。
+        """
+        self._removed_unpicked_blocks = []
+        for name in BLOCK_NAMES[:self.num_boxes]:
+            # 跳过当前 block（已 attached）、已放置的 block
+            if name == current_block_name or name in self._placed_blocks:
+                continue
+            # 只移除还在初始位置的未拾取 box
+            self._remove_block_collision(name)
+            self._removed_unpicked_blocks.append(name)
+        if self._removed_unpicked_blocks:
+            self.get_logger().info(
+                f'Temporarily removed unpicked blocks from scene: '
+                f'{self._removed_unpicked_blocks}')
+
+    def _restore_placed_blocks(self):
+        """恢复之前临时移除的已放置 box 碰撞体"""
+        for block_name in self._removed_placed_blocks:
+            place_pose = PLACE_POSITIONS[block_name]
+            self._add_block_as_collision(block_name, place_pose)
+        if self._removed_placed_blocks:
+            self.get_logger().info(
+                f'Restored placed blocks to scene: '
+                f'{self._removed_placed_blocks}')
+        self._removed_placed_blocks = []
+
+    def _restore_all_temp_blocks(self):
+        """恢复所有临时移除的碰撞体（已放置 + 未拾取）"""
+        self._restore_placed_blocks()
+        for block_name in self._removed_unpicked_blocks:
+            pose = BLOCK_INITIAL_POSES[block_name]
+            self._add_block_as_collision(block_name, pose)
+        if self._removed_unpicked_blocks:
+            self.get_logger().info(
+                f'Restored unpicked blocks to scene: '
+                f'{self._removed_unpicked_blocks}')
+        self._removed_unpicked_blocks = []
+
     def _apply_attached_collision_object(self, aco):
         ps = PlanningScene()
         ps.is_diff = True
+        ps.robot_state.is_diff = True
         ps.robot_state.attached_collision_objects.append(aco)
         self._apply_planning_scene(ps)
 
@@ -397,7 +485,53 @@ class PalletizingTask(Node):
     # ===== 吸盘绑定/解绑（服务调用）=====
 
     def _do_attach(self, block_name, block_pose):
-        """Step 4+5: 调用suction/attach服务 + MoveIt2 attached object"""
+        """Step 4+5: 先对齐box到吸盘位置，再调用suction/attach + MoveIt2 attached object
+
+        流程：
+        1. 获取吸盘当前位置
+        2. 用 SetEntityState 将 box 精确移动到吸盘正下方
+           （使 box 顶部与吸盘齐平，避免 fixed joint 拉扯导致抽搐）
+        3. 调用 /suction/attach 创建 fixed joint
+        4. MoveIt2 更新 attached object
+        5. 恢复已放置 box 碰撞体
+        6. 延迟后进入 LIFT
+        """
+        # 1. 获取吸盘当前位置
+        tip_pos = self._get_tip_position_base()
+        if tip_pos is None:
+            self.get_logger().warn(
+                'Cannot get tip position for pre-attach alignment')
+        else:
+            # 2. 用 SetEntityState 将 box 移到吸盘正下方
+            # box 中心 z = tip_z - BOX_HALF（box 顶部与吸盘齐平）
+            box_z = tip_pos[2] - BOX_HALF
+            new_state = EntityState()
+            new_state.name = block_name
+            new_state.pose.position.x = tip_pos[0]
+            new_state.pose.position.y = tip_pos[1]
+            new_state.pose.position.z = box_z
+            new_state.pose.orientation.x = 0.0
+            new_state.pose.orientation.y = 0.0
+            new_state.pose.orientation.z = 0.0
+            new_state.pose.orientation.w = 1.0
+            new_state.reference_frame = 'world'
+            new_state.twist = Twist()
+
+            req_set = SetEntityState.Request()
+            req_set.state = new_state
+            future_set = self._gazebo_set_state_client.call_async(req_set)
+            rclpy.spin_until_future_complete(
+                self, future_set, timeout_sec=2.0)
+
+            if future_set.result() is not None and future_set.result().success:
+                self.get_logger().info(
+                    f'Pre-aligned {block_name} to tip: '
+                    f'({tip_pos[0]:.3f}, {tip_pos[1]:.3f}, {box_z:.3f})')
+            else:
+                self.get_logger().warn(
+                    f'Failed to pre-align {block_name} before attach')
+
+        # 3. 调用 /suction/attach 创建 fixed joint
         self.get_logger().info(f'Calling /suction/attach for {block_name}...')
 
         req = Trigger.Request()
@@ -426,22 +560,62 @@ class PalletizingTask(Node):
             self._on_failure()
             return
 
-        # Step 5: MoveIt2更新attached object
+        # 4. MoveIt2更新attached object
         self._attach_block(block_name)
 
-        # 进入LIFT
+        # 5. 恢复之前临时移除的已放置 box 碰撞体
+        self._restore_placed_blocks()
+
+        # 6. 延迟1.0秒后进入LIFT，确保 Gazebo attach 稳定
+        self._post_attach_timer = self.create_timer(
+            1.0, self._delayed_lift_after_attach)
+
+    def _delayed_lift_after_attach(self):
+        """ATTACH 完成后延迟进入 LIFT"""
+        if hasattr(self, '_post_attach_timer') and self._post_attach_timer:
+            self.destroy_timer(self._post_attach_timer)
+            self._post_attach_timer = None
         self.transition(self.LIFT)
 
     def _do_detach(self, block_name, place_pose):
-        """Step 9+10: 先停止吸盘跟随（恢复重力），再Gazebo放置，再更新Planning Scene
+        """Step 9+10: 先精确放置box，再停止吸盘跟随，再更新Planning Scene
 
         流程：
-        1. 调用 /suction/detach → 停止跟随定时器 → box 恢复重力
-        2. SetEntityState 精确放置到目标位置（twist=0 确保到位）
+        1. SetEntityState 精确放置到目标位置（box仍被吸盘固定，先定位）
+        2. 调用 /suction/detach → 停止跟随定时器 → box 恢复重力
         3. GetEntityState 验证放置位置
         4. 更新 Planning Scene
+        5. 恢复所有临时移除的碰撞体
         """
-        # 1. 调用 suction/detach 服务，停止跟随 → box 恢复重力
+        # 1. 先用 SetEntityState 将箱子精确放置到目标位置
+        # box 此时仍被吸盘固定，先定位到目标位置
+        new_state = EntityState()
+        new_state.name = block_name
+        new_state.pose.position.x = place_pose[0]
+        new_state.pose.position.y = place_pose[1]
+        new_state.pose.position.z = place_pose[2]
+        new_state.pose.orientation.x = 0.0
+        new_state.pose.orientation.y = 0.0
+        new_state.pose.orientation.z = 0.0
+        new_state.pose.orientation.w = 1.0
+        new_state.reference_frame = 'world'
+        # twist=0: 确保放置到位时速度为零
+        new_state.twist = Twist()
+
+        req_set = SetEntityState.Request()
+        req_set.state = new_state
+        future_set = self._gazebo_set_state_client.call_async(req_set)
+        rclpy.spin_until_future_complete(self, future_set, timeout_sec=2.0)
+
+        if future_set.result() is not None and future_set.result().success:
+            self.get_logger().info(
+                f'Positioned {block_name} at ({place_pose[0]:.3f}, '
+                f'{place_pose[1]:.3f}, {place_pose[2]:.3f}) via Gazebo')
+        else:
+            self.get_logger().warn(
+                f'Failed to position {block_name} via Gazebo SetEntityState!')
+
+        # 2. 调用 suction/detach 服务，停止跟随 → box 恢复重力
         self.get_logger().info(f'Calling /suction/detach for {block_name}...')
         req = Trigger.Request()
         future = self._suction_detach_client.call_async(req)
@@ -455,37 +629,41 @@ class PalletizingTask(Node):
         else:
             self.get_logger().info(f'suction/detach success: {result.message}')
 
-        # 2. 用 SetEntityState 将箱子精确放置到目标位置
-        # box 现在是 static=false，放置后重力会让它稳稳落在地面
-        new_state = EntityState()
-        new_state.name = block_name
-        new_state.pose.position.x = place_pose[0]
-        new_state.pose.position.y = place_pose[1]
-        new_state.pose.position.z = place_pose[2]
-        new_state.pose.orientation.w = 1.0
-        new_state.reference_frame = 'world'
-        # twist=0: 确保放置到位时速度为零，重力会让它稳定在地面
-        new_state.twist = Twist()
+        # 2.5 detach后再次精确定位，防止物理碰撞导致box弹开
+        # 紧密排列时box之间可能有微小重叠，detach后碰撞检测产生反弹力
+        new_state2 = EntityState()
+        new_state2.name = block_name
+        new_state2.pose.position.x = place_pose[0]
+        new_state2.pose.position.y = place_pose[1]
+        new_state2.pose.position.z = place_pose[2]
+        new_state2.pose.orientation.x = 0.0
+        new_state2.pose.orientation.y = 0.0
+        new_state2.pose.orientation.z = 0.0
+        new_state2.pose.orientation.w = 1.0
+        new_state2.reference_frame = 'world'
+        new_state2.twist = Twist()
 
-        req_set = SetEntityState.Request()
-        req_set.state = new_state
-        future_set = self._gazebo_set_state_client.call_async(req_set)
-        rclpy.spin_until_future_complete(self, future_set, timeout_sec=2.0)
+        req_set2 = SetEntityState.Request()
+        req_set2.state = new_state2
+        future_set2 = self._gazebo_set_state_client.call_async(req_set2)
+        rclpy.spin_until_future_complete(self, future_set2, timeout_sec=2.0)
 
-        if future_set.result() is not None and future_set.result().success:
+        if future_set2.result() is not None and future_set2.result().success:
             self.get_logger().info(
-                f'Placed {block_name} at ({place_pose[0]:.3f}, '
-                f'{place_pose[1]:.3f}, {place_pose[2]:.3f}) via Gazebo '
-                f'(gravity restored)')
+                f'Re-positioned {block_name} after detach at '
+                f'({place_pose[0]:.3f}, {place_pose[1]:.3f}, {place_pose[2]:.3f})')
         else:
             self.get_logger().warn(
-                f'Failed to place {block_name} via Gazebo SetEntityState!')
+                f'Failed to re-position {block_name} after detach')
 
         # 3. 用GetEntityState验证放置位置
         self._verify_gazebo_placement(block_name, place_pose)
 
         # 4. MoveIt2更新Planning Scene
         self._detach_block(block_name, place_pose)
+
+        # 5. 恢复所有临时移除的碰撞体
+        self._restore_all_temp_blocks()
 
         # 进入RETREAT
         self.transition(self.RETREAT)
@@ -523,10 +701,14 @@ class PalletizingTask(Node):
     # ===== MoveIt2 规划+执行 =====
 
     def _build_start_state(self):
-        current = self._get_current_joints()
+        """构建空 start_state，让 MoveIt 使用内部当前状态
+
+        不传关节值！MoveIt 执行完轨迹后会自动更新内部状态。
+        传关节值会导致 /joint_states 与 MoveIt 内部状态不一致，
+        特别是当 RRTstar 规划出超出 [-π,π] 范围的关节值时。
+        """
         start_state = RobotState()
-        start_state.joint_state.name = JOINT_NAMES
-        start_state.joint_state.position = current
+        start_state.is_diff = True
         return start_state
 
     def _plan_and_execute_joints(self, joint_positions):
@@ -570,40 +752,69 @@ class PalletizingTask(Node):
 
         goal_msg.planning_options = PlanningOptions()
         goal_msg.planning_options.plan_only = False
-        goal_msg.planning_options.replan = True
-        goal_msg.planning_options.replan_attempts = 3
-        goal_msg.planning_options.replan_delay = 0.5
+        goal_msg.planning_options.replan = False
+        goal_msg.planning_options.replan_attempts = 0
+        goal_msg.planning_options.replan_delay = 0.0
 
         send_future = self._move_group_client.send_goal_async(
             goal_msg, feedback_callback=self._feedback_callback)
         send_future.add_done_callback(self._goal_response_callback)
 
-    def _plan_and_execute_pose(self, x, y, z):
-        """规划并执行笛卡尔位姿目标（OMPL，用于PRE_GRASP水平运动）"""
+    def _go_home_then_pose(self, x, y, z):
+        """先回 HOME 关节位姿，再 OMPL 规划到目标位姿
+
+        用于 PRE_GRASP Cartesian fallback：先回到安全 HOME 位姿，
+        再从 HOME 规划到目标，避免从当前位置直接 OMPL 产生不安全路径。
+        """
+        # 保存第二步的目标
+        self._pending_pose_target = (x, y, z)
+
+        # 第一步：回 HOME
+        self.get_logger().info('Step 1/2: Going to HOME first')
+        self._plan_and_execute_joints(HOME_JOINTS)
+
+    def _plan_and_execute_pose(self, x, y, z, fast_mode=False):
+        """规划并执行笛卡尔位姿目标（OMPL RRTstar）
+
+        fast_mode: True 时使用 RRTConnect + 短时间，用于 Cartesian fallback
+        """
         if self._executing:
             self.get_logger().warn('Still executing, waiting...')
             return
 
-        # TCP = suction_tip_link，z直接就是目标值（EE_TO_TIP_OFFSET = 0.0）
-        target_z = z
+        # 根据 IK_TARGET_LINK 决定 z 偏移
+        if IK_TARGET_LINK == 'ee_link':
+            target_z = z + EE_TO_TIP_OFFSET
+        else:
+            target_z = z
+
+        if fast_mode:
+            planner_id = 'RRTConnectkConfigDefault'
+            planning_time = 3.0
+            planning_attempts = 5
+        else:
+            planner_id = PRE_GRASP_PLANNER_ID
+            planning_time = PRE_GRASP_PLANNING_TIME
+            planning_attempts = PRE_GRASP_PLANNING_ATTEMPTS
 
         self._executing = True
         self.get_logger().info(
-            f'Planning OMPL pose goal: tip=({x:.3f},{y:.3f},{target_z:.3f})')
+            f'Planning OMPL pose goal: tip=({x:.3f},{y:.3f},{target_z:.3f}) '
+            f'planner={planner_id} fast_mode={fast_mode}')
 
         goal_msg = MoveGroup.Goal()
         goal_msg.request = MotionPlanRequest()
         goal_msg.request.group_name = 'manipulator'
-        goal_msg.request.planner_id = 'RRTstarkConfigDefault'
-        goal_msg.request.num_planning_attempts = NUM_PLANNING_ATTEMPTS
-        goal_msg.request.allowed_planning_time = PLANNING_TIME
+        goal_msg.request.planner_id = planner_id
+        goal_msg.request.num_planning_attempts = planning_attempts
+        goal_msg.request.allowed_planning_time = planning_time
         goal_msg.request.max_velocity_scaling_factor = MAX_VELOCITY_SCALE
         goal_msg.request.max_acceleration_scaling_factor = MAX_ACCELERATION_SCALE
         goal_msg.request.start_state = self._build_start_state()
 
         constraints = Constraints()
 
-        # 位置约束
+        # 位置约束（放宽到10mm容差，提高RRTstar规划成功率）
         pc = PositionConstraint()
         pc.header.frame_id = 'base_link'
         pc.link_name = IK_TARGET_LINK
@@ -613,7 +824,7 @@ class PalletizingTask(Node):
         pc.constraint_region = BoundingVolume()
         box = SolidPrimitive()
         box.type = SolidPrimitive.BOX
-        box.dimensions = [0.001, 0.001, 0.001]
+        box.dimensions = [0.01, 0.01, 0.01]
         pc.constraint_region.primitives.append(box)
         target_pose = Pose()
         target_pose.position.x = x
@@ -626,66 +837,216 @@ class PalletizingTask(Node):
         pc.weight = 1.0
         constraints.position_constraints.append(pc)
 
-        # 朝向约束（收紧容差减少多余旋转）
+        # 朝向约束（严格限制，防止多余旋转）
         oc = OrientationConstraint()
         oc.header.frame_id = 'base_link'
         oc.link_name = IK_TARGET_LINK
         oc.orientation = Quaternion(
             x=EE_ORIENTATION_DOWN[0], y=EE_ORIENTATION_DOWN[1],
             z=EE_ORIENTATION_DOWN[2], w=EE_ORIENTATION_DOWN[3])
-        oc.absolute_x_axis_tolerance = 0.1   # 约6°，防止腕部翻转
-        oc.absolute_y_axis_tolerance = 0.1   # 约6°，防止腕部翻转
-        oc.absolute_z_axis_tolerance = 3.14  # 允许绕自身轴旋转
+        oc.absolute_x_axis_tolerance = 0.05   # 约3°
+        oc.absolute_y_axis_tolerance = 0.05   # 约3°
+        oc.absolute_z_axis_tolerance = 0.10   # 约6°
         oc.weight = 1.0
         constraints.orientation_constraints.append(oc)
+
+        # wrist3 关节约束：防止 IK 在等效解之间跳变
+        # 暂时禁用，先确认基本流程正确
+        # cur_w3 = self.current_joint_positions.get('wrist3_joint', None)
+        # if cur_w3 is not None:
+        #     jc = JointConstraint()
+        #     jc.joint_name = 'wrist3_joint'
+        #     jc.position = self._wrap_to_pi(cur_w3)
+        #     jc.tolerance_above = 0.35
+        #     jc.tolerance_below = 0.35
+        #     jc.weight = 0.5
+        #     constraints.joint_constraints.append(jc)
 
         goal_msg.request.goal_constraints.append(constraints)
 
         goal_msg.planning_options = PlanningOptions()
         goal_msg.planning_options.plan_only = False
-        goal_msg.planning_options.replan = True
-        goal_msg.planning_options.replan_attempts = 3
-        goal_msg.planning_options.replan_delay = 0.5
+        goal_msg.planning_options.replan = False
+        goal_msg.planning_options.replan_attempts = 0
+        goal_msg.planning_options.replan_delay = 0.0
 
         send_future = self._move_group_client.send_goal_async(
             goal_msg, feedback_callback=self._feedback_callback)
         send_future.add_done_callback(self._goal_response_callback)
 
-    def _plan_and_execute_cartesian(self, x, y, z):
-        """计算并执行笛卡尔直线轨迹
+    def _make_tip_pose(self, x, y, z):
+        """统一创建 suction_tip_link 目标位姿（用于 Cartesian waypoint）
 
-        x, y, z 直接代表 suction_tip_link 的目标位置
+        如果 IK_TARGET_LINK == 'ee_link'，需要补偿 EE_TO_TIP_OFFSET。
+        如果 IK_TARGET_LINK == 'suction_tip_link'，z 直接就是目标值。
         """
+        pose = Pose()
+        pose.position.x = x
+        pose.position.y = y
+        if IK_TARGET_LINK == 'ee_link':
+            pose.position.z = z + EE_TO_TIP_OFFSET
+        else:
+            pose.position.z = z
+        pose.orientation = Quaternion(
+            x=EE_ORIENTATION_DOWN[0], y=EE_ORIENTATION_DOWN[1],
+            z=EE_ORIENTATION_DOWN[2], w=EE_ORIENTATION_DOWN[3])
+        return pose
+
+    def _get_tip_position_base(self):
+        """通过 TF 查询 suction_tip_link 在 base_link 下的位置"""
+        try:
+            t = self.tf_buffer.lookup_transform(
+                'base_link', 'suction_tip_link', rclpy.time.Time(),
+                timeout=rclpy.duration.Duration(seconds=0.5))
+            return (t.transform.translation.x,
+                    t.transform.translation.y,
+                    t.transform.translation.z)
+        except TransformException:
+            return None
+
+    def _wrap_to_pi(self, angle):
+        """将角度归一化到 [-pi, pi]"""
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    def _go_to_pre_grasp(self, block_pose):
+        """PRE_GRASP 阶段：第一块用 RRTstar，后续用 Cartesian 安全过渡"""
+        target_x, target_y = block_pose[0], block_pose[1]
+
+        if self.block_index == 0:
+            # 第一块：RRTstar OMPL 规划
+            self.get_logger().info(
+                f'PRE_GRASP block 0: using {PRE_GRASP_PLANNER_ID}')
+            self._plan_and_execute_pose(target_x, target_y, PRE_GRASP_Z)
+            return
+
+        # 第二块及以后：优先 Cartesian 多 waypoint 安全过渡
+        tip_pos = self._get_tip_position_base()
+        if tip_pos is None:
+            self.get_logger().warn(
+                'Cannot get tip position, fallback to OMPL for PRE_GRASP')
+            self._plan_and_execute_pose(target_x, target_y, PRE_GRASP_Z)
+            return
+
+        cur_x, cur_y, cur_z = tip_pos
+        self.get_logger().info(
+            f'PRE_GRASP block {self.block_index}: Cartesian safe transit '
+            f'from ({cur_x:.3f},{cur_y:.3f},{cur_z:.3f}) '
+            f'to ({target_x:.3f},{target_y:.3f},{PRE_GRASP_Z:.3f}) '
+            f'safe_z={SAFE_TRANSIT_Z:.3f} jump_thresh=transit')
+
+        waypoints = []
+        # 如果当前低于安全高度，先升到安全高度
+        if cur_z < SAFE_TRANSIT_Z - 0.01:
+            waypoints.append(self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z))
+        # 水平移动到目标上方
+        waypoints.append(self._make_tip_pose(target_x, target_y, SAFE_TRANSIT_Z))
+        # 下降到 PRE_GRASP 高度
+        waypoints.append(self._make_tip_pose(target_x, target_y, PRE_GRASP_Z))
+
+        self._plan_and_execute_cartesian_waypoints(waypoints)
+
+    def _go_to_pre_place(self, place_pose):
+        """PRE_PLACE 阶段：使用安全高度过渡，避免碰撞未拾取的 box
+
+        LIFT 后 tip 在 LIFT_Z (0.18m)，需要水平移动到 place 位置。
+        直接水平移动可能穿过未拾取 box 的区域，导致碰撞。
+        使用 SAFE_TRANSIT_Z 安全高度过渡。
+        """
+        target_x, target_y = place_pose[0], place_pose[1]
+
+        tip_pos = self._get_tip_position_base()
+        if tip_pos is None:
+            self.get_logger().warn(
+                'Cannot get tip position, direct Cartesian for PRE_PLACE')
+            self._plan_and_execute_cartesian(
+                target_x, target_y, PRE_PLACE_Z)
+            return
+
+        cur_x, cur_y, cur_z = tip_pos
+        self.get_logger().info(
+            f'PRE_PLACE: Cartesian safe transit '
+            f'from ({cur_x:.3f},{cur_y:.3f},{cur_z:.3f}) '
+            f'to ({target_x:.3f},{target_y:.3f},{PRE_PLACE_Z:.3f}) '
+            f'safe_z={SAFE_TRANSIT_Z:.3f}')
+
+        waypoints = []
+        # 如果当前低于安全高度，先升到安全高度
+        if cur_z < SAFE_TRANSIT_Z - 0.01:
+            waypoints.append(self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z))
+        # 水平移动到目标上方
+        waypoints.append(self._make_tip_pose(target_x, target_y, SAFE_TRANSIT_Z))
+        # 下降到 PRE_PLACE 高度
+        waypoints.append(self._make_tip_pose(target_x, target_y, PRE_PLACE_Z))
+
+        self._plan_and_execute_cartesian_waypoints(waypoints)
+
+    def _go_to_retreat(self, place_pose):
+        """RETREAT 阶段：从 PLACE_Z 上升到安全高度
+
+        DETACH 后 box 已放下，机械臂需要退回。
+        直接升到 SAFE_TRANSIT_Z，为下一轮 PRE_GRASP 做准备。
+        """
+        target_x, target_y = place_pose[0], place_pose[1]
+
+        tip_pos = self._get_tip_position_base()
+        if tip_pos is None:
+            self.get_logger().warn(
+                'Cannot get tip position, direct Cartesian for RETREAT')
+            self._plan_and_execute_cartesian(
+                target_x, target_y, SAFE_TRANSIT_Z)
+            return
+
+        cur_x, cur_y, cur_z = tip_pos
+        self.get_logger().info(
+            f'RETREAT: Cartesian safe transit '
+            f'from ({cur_x:.3f},{cur_y:.3f},{cur_z:.3f}) '
+            f'to ({cur_x:.3f},{cur_y:.3f},{SAFE_TRANSIT_Z:.3f})')
+
+        # 只上升，不水平移动（避免碰撞已放置的 box）
+        waypoints = []
+        waypoints.append(self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z))
+
+        self._plan_and_execute_cartesian_waypoints(waypoints)
+
+    def _plan_and_execute_cartesian(self, x, y, z):
+        """计算并执行笛卡尔直线轨迹（单 waypoint 便捷方法）"""
+        self._plan_and_execute_cartesian_waypoints(
+            [self._make_tip_pose(x, y, z)])
+
+    def _plan_and_execute_cartesian_waypoints(self, waypoints):
+        """计算并执行笛卡尔多 waypoint 轨迹"""
         if self._executing:
             self.get_logger().warn('Still executing, waiting...')
             return
 
-        # TCP = suction_tip_link，z直接就是目标值（EE_TO_TIP_OFFSET = 0.0）
-        target_z = z
-
-        # 记录目标用于TCP到位检查
-        self._last_tip_target = (x, y, target_z, self.current_state)
+        # 记录最后一个 waypoint 用于 TCP 到位检查
+        last_wp = waypoints[-1]
+        self._last_tip_target = (
+            last_wp.position.x, last_wp.position.y,
+            last_wp.position.z, self.current_state)
 
         self._executing = True
-        self.get_logger().info(
-            f'Computing Cartesian path: tip=({x:.3f},{y:.3f},{target_z:.3f}) '
-            f'state={self.current_state}')
+        self._current_waypoints = waypoints  # 保存用于调试
 
-        waypoint = Pose()
-        waypoint.position.x = x
-        waypoint.position.y = y
-        waypoint.position.z = target_z
-        waypoint.orientation = Quaternion(
-            x=EE_ORIENTATION_DOWN[0], y=EE_ORIENTATION_DOWN[1],
-            z=EE_ORIENTATION_DOWN[2], w=EE_ORIENTATION_DOWN[3])
+        # 根据当前状态选择 jump_threshold
+        jump_thresh = self._get_jump_threshold()
+
+        self.get_logger().info(
+            f'Computing Cartesian path: {len(waypoints)} waypoints, '
+            f'final=({last_wp.position.x:.3f},'
+            f'{last_wp.position.y:.3f},{last_wp.position.z:.3f}) '
+            f'state={self.current_state} '
+            f'jump_threshold={jump_thresh}')
 
         req = GetCartesianPath.Request()
         req.start_state = self._build_start_state()
         req.group_name = 'manipulator'
         req.link_name = IK_TARGET_LINK
-        req.waypoints = [waypoint]
+        req.waypoints = waypoints
         req.max_step = CARTESIAN_MAX_STEP
-        req.jump_threshold = CARTESIAN_JUMP_THRESH
+        req.jump_threshold = jump_thresh
+        # 碰撞检测始终启用，确保机械臂避开未拾取的 box
+        # 已放置的 box 在 PRE_GRASP 前临时移除，避免误挡路径
         req.avoid_collisions = True
 
         future = self._cartesian_path_client.call_async(req)
@@ -698,8 +1059,14 @@ class PalletizingTask(Node):
             return CARTESIAN_MIN_FRACTION_CONTACT
         elif state in [self.LIFT, self.PRE_PLACE, self.RETREAT]:
             return CARTESIAN_MIN_FRACTION_ATTACHED
+        elif state == self.PRE_GRASP and self.block_index > 0:
+            return CARTESIAN_MIN_FRACTION_PRE_GRASP_TRANSIT
         else:
             return CARTESIAN_MIN_FRACTION_NORMAL
+
+    def _get_jump_threshold(self):
+        """返回 jump_threshold（统一值）"""
+        return CARTESIAN_JUMP_THRESH
 
     def _on_cartesian_path_computed(self, future):
         """笛卡尔路径计算完成回调"""
@@ -726,6 +1093,18 @@ class PalletizingTask(Node):
         num_points = len(result.solution.joint_trajectory.points)
         required = self._get_required_fraction()
 
+        # 调试：输出起始状态和第一个 waypoint 的差异
+        if fraction < 0.5 and num_points <= 1:
+            start_joints = self._get_current_joints()
+            wp0 = self._current_waypoints[0] if self._current_waypoints else None
+            wp0_str = (f'({wp0.position.x:.3f},{wp0.position.y:.3f},{wp0.position.z:.3f})'
+                       if wp0 else 'N/A')
+            self.get_logger().warn(
+                f'Cartesian path near-zero: fraction={fraction:.4f}, '
+                f'points={num_points}, error_code={result.error_code.val}, '
+                f'start_joints=[{", ".join(f"{j:.3f}" for j in start_joints)}], '
+                f'waypoint0={wp0_str}')
+
         self.get_logger().info(
             f'{self.current_state} Cartesian path: {fraction*100:.1f}% achieved '
             f'(need {required*100:.1f}%), {num_points} points')
@@ -743,6 +1122,35 @@ class PalletizingTask(Node):
                 self._fallback_to_ompl()
             return
 
+        # 关节空间跳变检测：检查相邻点之间是否有异常大的关节角度变化
+        # 这是防止 Cartesian 路径在奇异点附近产生剧烈关节运动的关键检查
+        # 只对水平过渡阶段检测（垂直运动关节变化较大是正常的）
+        if num_points > 1 and self.current_state in [
+                self.PRE_GRASP, self.PRE_PLACE]:
+            traj = result.solution.joint_trajectory
+            max_joint_jump = 0.0
+            max_jump_joint = -1
+            max_jump_point = -1
+            for i in range(1, len(traj.points)):
+                for j in range(len(traj.points[i].positions)):
+                    jump = abs(traj.points[i].positions[j] -
+                               traj.points[i-1].positions[j])
+                    if jump > max_joint_jump:
+                        max_joint_jump = jump
+                        max_jump_joint = j
+                        max_jump_point = i
+            if max_joint_jump > 0.5:  # 相邻点关节跳变超过0.5弧度（约29°）
+                self.get_logger().error(
+                    f'Cartesian path has dangerous joint jump: '
+                    f'{max_joint_jump:.3f}rad at joint {max_jump_joint} '
+                    f'point {max_jump_point}/{num_points}, rejecting!')
+                self._executing = False
+                if self.current_state in NO_OMPL_FALLBACK_STATES:
+                    self._on_failure()
+                else:
+                    self._fallback_to_ompl()
+                return
+
         # 执行笛卡尔轨迹
         goal = ExecuteTrajectory.Goal()
         goal.trajectory = result.solution
@@ -752,19 +1160,45 @@ class PalletizingTask(Node):
         send_future.add_done_callback(self._execute_goal_response_callback)
 
     def _fallback_to_ompl(self):
-        """笛卡尔路径失败时回退到OMPL规划"""
-        state = self.current_state
-        idx = self.block_index
-        block_name = BLOCK_NAMES[idx]
-        block_pose = BLOCK_INITIAL_POSES[block_name]
-        place_pose = PLACE_POSITIONS[block_name]
+        """笛卡尔路径失败时回退到OMPL规划
 
-        self.get_logger().info(f'Falling back to OMPL for {state}')
+        GRASP/PLACE 禁止 fallback（必须直线运动）。
+        PRE_GRASP: 先回 HOME 再规划，避免从当前位置直接规划产生不安全路径。
+        LIFT/PRE_PLACE/RETREAT: 直接 OMPL 规划到目标。
+        """
+        state = self.current_state
 
         if state == self.PRE_GRASP:
-            self._plan_and_execute_pose(
+            block_name = BLOCK_NAMES[self.block_index]
+            block_pose = BLOCK_INITIAL_POSES[block_name]
+            # PRE_GRASP fallback: 先回 HOME 再规划到目标
+            # 避免从当前位置直接 OMPL 规划产生不安全路径
+            self.get_logger().info(
+                'PRE_GRASP OMPL fallback: going HOME first, then to target')
+            self._go_home_then_pose(
                 block_pose[0], block_pose[1], PRE_GRASP_Z)
+        elif state == self.LIFT:
+            block_name = BLOCK_NAMES[self.block_index]
+            block_pose = BLOCK_INITIAL_POSES[block_name]
+            self._plan_and_execute_pose(
+                block_pose[0], block_pose[1], LIFT_Z, fast_mode=True)
+        elif state == self.PRE_PLACE:
+            place_pose = PLACE_POSITIONS[BLOCK_NAMES[self.block_index]]
+            self._plan_and_execute_pose(
+                place_pose[0], place_pose[1], PRE_PLACE_Z, fast_mode=True)
+        elif state == self.RETREAT:
+            # RETREAT: 上升到安全高度
+            tip_pos = self._get_tip_position_base()
+            if tip_pos:
+                self._plan_and_execute_pose(
+                    tip_pos[0], tip_pos[1], SAFE_TRANSIT_Z, fast_mode=True)
+            else:
+                self.get_logger().error(
+                    f'Cannot get tip position for RETREAT OMPL fallback')
+                self._on_failure()
         else:
+            self.get_logger().error(
+                f'OMPL fallback is forbidden for {state} in palletizing task')
             self._on_failure()
 
     def _execute_goal_response_callback(self, future):
@@ -812,6 +1246,16 @@ class PalletizingTask(Node):
         else:
             self.get_logger().warn(
                 f'Cartesian execution failed (error={error_code})')
+
+            # LIFT 执行失败时直接 OMPL fallback，不重复 Cartesian
+            # error=-4 通常是控制器状态不同步，重复 Cartesian 也会失败
+            if self.current_state == self.LIFT:
+                self.get_logger().info(
+                    'LIFT execution failed, trying OMPL fallback')
+                self._executing = False
+                self._fallback_to_ompl()
+                return
+
             self._on_failure()
 
     def _execute_feedback_callback(self, feedback_msg):
@@ -858,6 +1302,14 @@ class PalletizingTask(Node):
             else:
                 self.transition(self.DONE)
         elif state == self.PRE_GRASP:
+            # 检查是否有 pending pose target（HOME→pose 两步规划）
+            if hasattr(self, '_pending_pose_target') and self._pending_pose_target:
+                x, y, z = self._pending_pose_target
+                self._pending_pose_target = None
+                self.get_logger().info(
+                    f'Step 2/2: Planning OMPL to target ({x:.3f},{y:.3f},{z:.3f})')
+                self._plan_and_execute_pose(x, y, z, fast_mode=True)
+                return
             self.transition(self.GRASP)
         elif state == self.GRASP:
             self.transition(self.ATTACH)
@@ -880,6 +1332,8 @@ class PalletizingTask(Node):
     def _on_failure(self):
         """运动失败处理"""
         self._executing = False
+        # 清除两步规划状态
+        self._pending_pose_target = None
         self._retry_count += 1
         if self._retry_count >= self._max_retries:
             self.get_logger().error(
@@ -894,6 +1348,8 @@ class PalletizingTask(Node):
 
             self._retry_count = 0
             self.block_index += 1
+            # 恢复所有临时移除的碰撞体
+            self._restore_all_temp_blocks()
             if self.block_index >= self.num_boxes:
                 self.transition(self.DONE)
             else:

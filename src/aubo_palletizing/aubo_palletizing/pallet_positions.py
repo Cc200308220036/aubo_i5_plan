@@ -69,7 +69,7 @@ BLOCK_INITIAL_POSES = {
 BLOCK_NAMES = ['box_1', 'box_2', 'box_3', 'box_4']
 
 # ===== 码放目标位姿（2x2排列）=====
-# 间距 = 箱子尺寸 = 0.06m
+# 间距 = 箱子尺寸 = 0.06m（紧密排列，空间利用率优先）
 PLACE_POSITIONS = {
     'box_1': [0.35, 0.15, BOX_HALF, 0, 0, 0, 1],
     'box_2': [0.35, 0.21, BOX_HALF, 0, 0, 0, 1],
@@ -82,14 +82,14 @@ PLACE_POSITIONS = {
 # suction_tip_link 原点 = 真实吸盘接触面
 # pre-grasp: 物料块顶部上方8cm
 PRE_GRASP_Z = BOX_TOP_Z + 0.08  # 0.14
-# grasp: 吸盘接触面与物料块顶部齐平
-GRASP_Z = BOX_TOP_Z  # 0.06
+# grasp: 吸盘在物料块上方5mm处attach（避免贴合太近导致box抽搐）
+GRASP_Z = BOX_TOP_Z + 0.005  # 0.065
 # lift: 物料块顶部上方12cm
 LIFT_Z = BOX_TOP_Z + 0.12  # 0.18
 # pre-place: 目标位置上方8cm
 PRE_PLACE_Z = BOX_TOP_Z + 0.08  # 0.14
-# place: 吸盘接触面与目标位置顶部齐平
-PLACE_Z = BOX_TOP_Z  # 0.06
+# place: 吸盘在目标位置上方5mm处detach（与GRASP一致）
+PLACE_Z = BOX_TOP_Z + 0.005  # 0.065
 
-# Home位置（关节空间）- 所有关节0度
+# Home位置（关节空间）- 全0度，Gazebo spawn默认位置
 HOME_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
