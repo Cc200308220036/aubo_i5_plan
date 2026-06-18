@@ -3,7 +3,7 @@ project(aubo_gazebo)
 
 find_package(ament_cmake REQUIRED)
 
-install(DIRECTORY config launch worlds models
+install(DIRECTORY config launch worlds models media
   DESTINATION share/${PROJECT_NAME}
 )
 

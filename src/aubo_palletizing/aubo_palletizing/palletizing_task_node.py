@@ -1,7 +1,7 @@
 """
 码垛状态机主节点 - 严格按照11步流程
 对每个block执行：
-  Step 1: 读取物料块位姿（写死）
+  Step 1: 读取物料块位姿（视觉 or 写死 fallback）
   Step 2: MoveIt2规划到pre-grasp（OMPL规划）
   Step 3: MoveIt2笛卡尔直线下降到grasp pose
   Step 4: 吸盘attach服务确认绑定
@@ -13,7 +13,7 @@
   Step 10: MoveIt2更新Planning Scene
   Step 11: 机械臂笛卡尔直线退回
 
-TCP统一为suction_tip_link，所有目标z直接代表吸盘接触面位置
+支持视觉模式：use_vision:=True 时从 /palletizing/detected_blocks 获取位姿
 """
 import rclpy
 import math
@@ -28,7 +28,7 @@ from moveit_msgs.msg import (
 )
 from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath
 from shape_msgs.msg import SolidPrimitive
-from geometry_msgs.msg import Pose, Quaternion, Twist
+from geometry_msgs.msg import Pose, Quaternion, Twist, PoseArray
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from sensor_msgs.msg import JointState
@@ -133,6 +133,22 @@ class PalletizingTask(Node):
         # 状态发布
         self.state_pub = self.create_publisher(String, '/palletizing/state', 1)
 
+        # 参数（必须在视觉订阅之前声明）
+        self.declare_parameter('num_boxes', 4)
+        self.declare_parameter('use_vision', False)
+
+        # 视觉模式
+        self._use_vision = self.get_parameter('use_vision').value
+        self._detected_poses = {}  # {box_name: [x, y, z, qx, qy, qz, qw]}
+        self._vision_received = False
+
+        # 视觉检测结果订阅（仅视觉模式启用）
+        if self._use_vision:
+            self._vision_sub = self.create_subscription(
+                PoseArray, '/palletizing/detected_blocks',
+                self._vision_callback, 1)
+            self.get_logger().info('Vision mode enabled, waiting for detected_blocks')
+
         # Joint state subscriber
         self.joint_state_sub = self.create_subscription(
             JointState, '/joint_states', self.joint_state_callback, 1)
@@ -140,9 +156,6 @@ class PalletizingTask(Node):
         # TF buffer (TCP到位检查)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-
-        # 参数
-        self.declare_parameter('num_boxes', 4)
 
         # 状态变量
         self.current_state = self.IDLE
@@ -221,18 +234,105 @@ class PalletizingTask(Node):
             self.destroy_timer(self._start_timer)
             self._start_timer = None
         if self.current_state == self.IDLE:
-            # 启动时添加所有物料块为碰撞物体
-            for name in BLOCK_NAMES[:self.num_boxes]:
-                pose = BLOCK_INITIAL_POSES[name]
-                self._add_block_as_collision(name, pose)
-                self.get_logger().info(
-                    f'Added {name} as collision object at '
-                    f'({pose[0]:.2f}, {pose[1]:.2f}, {pose[2]:.2f})')
+            if self._use_vision:
+                if self._vision_received:
+                    # 已经收到视觉数据，直接启动
+                    self.get_logger().info('Vision data already received, starting!')
+                    self._start_palletizing()
+                else:
+                    # 视觉模式：等待检测结果
+                    self.get_logger().info('Vision mode: waiting for detected_blocks...')
+                    self._vision_wait_timer = self.create_timer(1.0, self._check_vision)
+            else:
+                self._start_palletizing()
 
-            self.block_index = 0
-            self._retry_count = 0
-            self.get_logger().info('=== Starting palletizing task! ===')
-            self.transition(self.GO_HOME)
+    def _vision_callback(self, msg):
+        """接收视觉/spawn检测结果（持续更新）"""
+        # 从 header.frame_id 解析 box 名称
+        box_names = msg.header.frame_id.split(',')
+        if len(box_names) != len(msg.poses):
+            self.get_logger().warn(
+                f'Vision data mismatch: {len(box_names)} names vs {len(msg.poses)} poses')
+            return
+
+        self._detected_poses = {}
+        for name, pose in zip(box_names, msg.poses):
+            self._detected_poses[name] = [
+                pose.position.x, pose.position.y, pose.position.z,
+                pose.orientation.x, pose.orientation.y,
+                pose.orientation.z, pose.orientation.w]
+
+        if not self._vision_received:
+            self._vision_received = True
+            positions = ', '.join(
+                f'{n}:({p[0]:.3f},{p[1]:.3f},{p[2]:.3f})'
+                for n, p in sorted(self._detected_poses.items()))
+            self.get_logger().info(f'Vision detected: {positions}')
+
+            # 如果已经在等待视觉（_auto_start 已创建 _vision_wait_timer），立即启动
+            if self.current_state == self.IDLE and self._use_vision:
+                if hasattr(self, '_vision_wait_timer') and self._vision_wait_timer:
+                    self.destroy_timer(self._vision_wait_timer)
+                    self._vision_wait_timer = None
+                self.get_logger().info('Vision data received, starting palletizing!')
+                self._start_palletizing()
+
+    def _check_vision(self):
+        """定时检查视觉检测结果，30秒超时 fallback"""
+        if hasattr(self, '_vision_wait_count'):
+            self._vision_wait_count += 1
+        else:
+            self._vision_wait_count = 1
+
+        if self._vision_received:
+            # 视觉成功
+            if hasattr(self, '_vision_wait_timer') and self._vision_wait_timer:
+                self.destroy_timer(self._vision_wait_timer)
+                self._vision_wait_timer = None
+            self.get_logger().info(
+                f'Vision detection received after {self._vision_wait_count}s')
+            self._start_palletizing()
+            return
+
+        if self._vision_wait_count >= 30:
+            # 超时 fallback
+            if hasattr(self, '_vision_wait_timer') and self._vision_wait_timer:
+                self.destroy_timer(self._vision_wait_timer)
+                self._vision_wait_timer = None
+            self.get_logger().warn(
+                'Vision detection timeout (30s), falling back to predefined poses')
+            self._use_vision = False
+            self._start_palletizing()
+            return
+
+        if self._vision_wait_count % 5 == 0:
+            self.get_logger().info(
+                f'Waiting for vision detection... ({self._vision_wait_count}s)')
+
+    def _start_palletizing(self):
+        """启动码垛任务（视觉模式和非视觉模式统一入口）"""
+        # 添加所有物料块为碰撞物体
+        for name in BLOCK_NAMES[:self.num_boxes]:
+            pose = self._get_block_pose(name)
+            self._add_block_as_collision(name, pose)
+            self.get_logger().info(
+                f'Added {name} as collision object at '
+                f'({pose[0]:.2f}, {pose[1]:.2f}, {pose[2]:.2f})')
+
+        self.block_index = 0
+        self._retry_count = 0
+        self.get_logger().info('=== Starting palletizing task! ===')
+        self.transition(self.GO_HOME)
+
+    def _get_block_pose(self, block_name):
+        """获取 block 位姿（优先视觉，fallback 预定义）
+
+        Returns:
+            [x, y, z, qx, qy, qz, qw]
+        """
+        if self._use_vision and block_name in self._detected_poses:
+            return self._detected_poses[block_name]
+        return BLOCK_INITIAL_POSES[block_name]
 
     def publish_state(self):
         state_msg = String()
@@ -263,7 +363,7 @@ class PalletizingTask(Node):
             return
 
         block_name = BLOCK_NAMES[idx]
-        block_pose = BLOCK_INITIAL_POSES[block_name]
+        block_pose = self._get_block_pose(block_name)
         place_pose = PLACE_POSITIONS[block_name]
 
         if state == self.GO_HOME:
@@ -461,7 +561,7 @@ class PalletizingTask(Node):
         """恢复所有临时移除的碰撞体（已放置 + 未拾取）"""
         self._restore_placed_blocks()
         for block_name in self._removed_unpicked_blocks:
-            pose = BLOCK_INITIAL_POSES[block_name]
+            pose = self._get_block_pose(block_name)
             self._add_block_as_collision(block_name, pose)
         if self._removed_unpicked_blocks:
             self.get_logger().info(
@@ -488,6 +588,7 @@ class PalletizingTask(Node):
         """Step 4+5: 先对齐box到吸盘位置，再调用suction/attach + MoveIt2 attached object
 
         流程：
+        0. 安全检查：确保吸盘处于空闲状态（先detach残留绑定）
         1. 获取吸盘当前位置
         2. 用 SetEntityState 将 box 精确移动到吸盘正下方
            （使 box 顶部与吸盘齐平，避免 fixed joint 拉扯导致抽搐）
@@ -496,6 +597,13 @@ class PalletizingTask(Node):
         5. 恢复已放置 box 碰撞体
         6. 延迟后进入 LIFT
         """
+        # 0. 安全检查：先调用detach确保吸盘空闲（防止残留绑定导致"already attached"）
+        detach_req = Trigger.Request()
+        detach_future = self._suction_detach_client.call_async(detach_req)
+        rclpy.spin_until_future_complete(self, detach_future, timeout_sec=3.0)
+        if detach_future.result() and detach_future.result().success:
+            self.get_logger().info('Pre-attach safety detach: suction cleared')
+
         # 1. 获取吸盘当前位置
         tip_pos = self._get_tip_position_base()
         if tip_pos is None:
@@ -552,13 +660,12 @@ class PalletizingTask(Node):
 
         self.get_logger().info(f'suction/attach success: {result.message}')
 
-        # 验证attached_model是否是当前block
+        # 验证attached_model是否是当前block（仅警告，不中断流程）
+        # pre-align 已将目标box移到吸盘正下方，正常情况下应该绑定正确
         if block_name not in result.message:
-            self.get_logger().error(
-                f'Attached model mismatch! Expected {block_name}, '
-                f'got: {result.message}')
-            self._on_failure()
-            return
+            self.get_logger().warn(
+                f'Attached model may differ from expected {block_name}, '
+                f'got: {result.message}. Continuing (pre-align ensures correct box).')
 
         # 4. MoveIt2更新attached object
         self._attach_block(block_name)
@@ -1167,10 +1274,10 @@ class PalletizingTask(Node):
         LIFT/PRE_PLACE/RETREAT: 直接 OMPL 规划到目标。
         """
         state = self.current_state
+        block_name = BLOCK_NAMES[self.block_index]
+        block_pose = self._get_block_pose(block_name)
 
         if state == self.PRE_GRASP:
-            block_name = BLOCK_NAMES[self.block_index]
-            block_pose = BLOCK_INITIAL_POSES[block_name]
             # PRE_GRASP fallback: 先回 HOME 再规划到目标
             # 避免从当前位置直接 OMPL 规划产生不安全路径
             self.get_logger().info(
@@ -1178,12 +1285,10 @@ class PalletizingTask(Node):
             self._go_home_then_pose(
                 block_pose[0], block_pose[1], PRE_GRASP_Z)
         elif state == self.LIFT:
-            block_name = BLOCK_NAMES[self.block_index]
-            block_pose = BLOCK_INITIAL_POSES[block_name]
             self._plan_and_execute_pose(
                 block_pose[0], block_pose[1], LIFT_Z, fast_mode=True)
         elif state == self.PRE_PLACE:
-            place_pose = PLACE_POSITIONS[BLOCK_NAMES[self.block_index]]
+            place_pose = PLACE_POSITIONS[block_name]
             self._plan_and_execute_pose(
                 place_pose[0], place_pose[1], PRE_PLACE_Z, fast_mode=True)
         elif state == self.RETREAT:

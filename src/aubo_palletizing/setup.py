@@ -32,6 +32,8 @@ setup(
         'console_scripts': [
             'palletizing_task_node = aubo_palletizing.palletizing_task_node:main',
             'suction_controller_node = aubo_palletizing.suction_controller_node:main',
+            'spawn_boxes_node = aubo_palletizing.spawn_boxes_node:main',
+            'vision_node = aubo_palletizing.vision_node:main',
         ],
     },
 )

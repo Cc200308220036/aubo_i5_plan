@@ -1,0 +1,7 @@
+[INFO] [1781335042.749388885] [spawn_aubo]: Spawn Entity started
+[INFO] [1781335042.749644377] [spawn_aubo]: Loading entity published on topic robot_description
+[INFO] [1781335042.751011936] [spawn_aubo]: Waiting for entity xml on robot_description
+[INFO] [1781335042.762297295] [spawn_aubo]: Waiting for service /spawn_entity, timeout = 30
+[INFO] [1781335042.762489698] [spawn_aubo]: Waiting for service /spawn_entity
+[ERROR] [1781335072.799903241] [spawn_aubo]: Service /spawn_entity unavailable. Was Gazebo started with GazeboRosFactory?
+[ERROR] [1781335072.800330356] [spawn_aubo]: Spawn service failed. Exiting.

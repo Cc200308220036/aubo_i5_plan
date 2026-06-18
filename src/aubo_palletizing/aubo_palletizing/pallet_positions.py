@@ -57,24 +57,25 @@ EE_LINK = 'suction_tip_link'
 # suction_tip_link原点 = 真实吸盘接触面，无需偏移
 EE_TO_TIP_OFFSET = 0.0
 
-# ===== 物料块初始位姿（写死）=====
+# ===== 物料块初始位姿（写死，作为视觉 fallback）=====
 # 格式: [x, y, z, qx, qy, qz, qw]
+# 注意：box 命名从 box_0 开始，与 ArUco marker ID 对应
 BLOCK_INITIAL_POSES = {
-    'box_1': [0.35, -0.20, BOX_HALF, 0, 0, 0, 1],
-    'box_2': [0.35, -0.10, BOX_HALF, 0, 0, 0, 1],
-    'box_3': [0.45, -0.20, BOX_HALF, 0, 0, 0, 1],
-    'box_4': [0.45, -0.10, BOX_HALF, 0, 0, 0, 1],
+    'box_0': [0.35, -0.20, BOX_HALF, 0, 0, 0, 1],
+    'box_1': [0.35, -0.10, BOX_HALF, 0, 0, 0, 1],
+    'box_2': [0.45, -0.20, BOX_HALF, 0, 0, 0, 1],
+    'box_3': [0.45, -0.10, BOX_HALF, 0, 0, 0, 1],
 }
 
-BLOCK_NAMES = ['box_1', 'box_2', 'box_3', 'box_4']
+BLOCK_NAMES = ['box_0', 'box_1', 'box_2', 'box_3']
 
 # ===== 码放目标位姿（2x2排列）=====
 # 间距 = 箱子尺寸 = 0.06m（紧密排列，空间利用率优先）
 PLACE_POSITIONS = {
-    'box_1': [0.35, 0.15, BOX_HALF, 0, 0, 0, 1],
-    'box_2': [0.35, 0.21, BOX_HALF, 0, 0, 0, 1],
-    'box_3': [0.41, 0.15, BOX_HALF, 0, 0, 0, 1],
-    'box_4': [0.41, 0.21, BOX_HALF, 0, 0, 0, 1],
+    'box_0': [0.35, 0.15, BOX_HALF, 0, 0, 0, 1],
+    'box_1': [0.35, 0.21, BOX_HALF, 0, 0, 0, 1],
+    'box_2': [0.41, 0.15, BOX_HALF, 0, 0, 0, 1],
+    'box_3': [0.41, 0.21, BOX_HALF, 0, 0, 0, 1],
 }
 
 # ===== 各阶段高度 =====

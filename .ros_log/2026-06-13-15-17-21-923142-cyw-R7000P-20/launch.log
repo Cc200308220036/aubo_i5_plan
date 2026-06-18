@@ -1,0 +1,25 @@
+1781335041.9237852 [INFO] [launch]: All log files can be found below /home/cyw/aubo_ros2_ws/.ros_log/2026-06-13-15-17-21-923142-cyw-R7000P-20
+1781335041.9238794 [INFO] [launch]: Default logging verbosity is set to INFO
+1781335042.4745715 [INFO] [gzserver-1]: process started with pid [22]
+1781335042.4748094 [INFO] [gzclient-2]: process started with pid [24]
+1781335042.4748755 [INFO] [robot_state_publisher-3]: process started with pid [26]
+1781335042.4749188 [INFO] [spawn_entity.py-4]: process started with pid [28]
+1781335042.4967914 [robot_state_publisher-3] [INFO] [1781335042.496440467] [robot_state_publisher]: got segment base_link
+1781335042.4969656 [robot_state_publisher-3] [INFO] [1781335042.496519175] [robot_state_publisher]: got segment ee_link
+1781335042.4970348 [robot_state_publisher-3] [INFO] [1781335042.496524535] [robot_state_publisher]: got segment foreArm_Link
+1781335042.4970896 [robot_state_publisher-3] [INFO] [1781335042.496527911] [robot_state_publisher]: got segment shoulder_Link
+1781335042.4971383 [robot_state_publisher-3] [INFO] [1781335042.496531057] [robot_state_publisher]: got segment suction_cup_link
+1781335042.4971838 [robot_state_publisher-3] [INFO] [1781335042.496533913] [robot_state_publisher]: got segment suction_tip_link
+1781335042.4974594 [robot_state_publisher-3] [INFO] [1781335042.496536698] [robot_state_publisher]: got segment upperArm_Link
+1781335042.4975452 [robot_state_publisher-3] [INFO] [1781335042.496539443] [robot_state_publisher]: got segment world
+1781335042.4975984 [robot_state_publisher-3] [INFO] [1781335042.496542309] [robot_state_publisher]: got segment wrist1_Link
+1781335042.4976454 [robot_state_publisher-3] [INFO] [1781335042.496545104] [robot_state_publisher]: got segment wrist2_Link
+1781335042.4976990 [robot_state_publisher-3] [INFO] [1781335042.496547669] [robot_state_publisher]: got segment wrist3_Link
+1781335042.8987241 [gzserver-1] X Error of failed request:  BadValue (integer parameter out of range for operation)
+1781335042.8988965 [gzserver-1]   Major opcode of failed request:  152 (GLX)
+1781335042.8989649 [gzserver-1]   Minor opcode of failed request:  3 (X_GLXCreateContext)
+1781335042.8990195 [gzserver-1]   Value in failed request:  0x0
+1781335042.8990686 [gzserver-1]   Serial number of failed request:  31
+1781335042.8991191 [gzserver-1]   Current serial number in output stream:  32
+1781335072.9467645 [ERROR] [spawn_entity.py-4]: process has died [pid 28, exit code 1, cmd '/opt/ros/humble/lib/gazebo_ros/spawn_entity.py -entity aubo -topic robot_description -x 0 -y 0 -z 0 --ros-args -r __node:=spawn_aubo'].
+1781335072.9494994 [INFO] [ros2-5]: process started with pid [88]
