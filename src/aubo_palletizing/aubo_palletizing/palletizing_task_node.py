@@ -119,7 +119,6 @@ class PalletizingTask(Node):
         # Gazebo SetEntityState client
         self._gazebo_set_state_client = self.create_client(
             SetEntityState, '/set_entity_state')
-
         # Gazebo GetEntityState client (放置验证)
         self._gazebo_get_state_client = self.create_client(
             GetEntityState, '/get_entity_state')
@@ -136,18 +135,26 @@ class PalletizingTask(Node):
         # 参数（必须在视觉订阅之前声明）
         self.declare_parameter('num_boxes', 4)
         self.declare_parameter('use_vision', False)
+        self.declare_parameter('vision_timeout', 10.0)
+        self.declare_parameter('vision_topic', '/palletizing/detected_blocks')
 
         # 视觉模式
         self._use_vision = self.get_parameter('use_vision').value
+        self._vision_timeout = self.get_parameter('vision_timeout').value
+        self._vision_topic = self.get_parameter('vision_topic').value
         self._detected_poses = {}  # {box_name: [x, y, z, qx, qy, qz, qw]}
+        self._vision_snapshot = None  # 首次视觉数据快照（运动中不再更新）
         self._vision_received = False
+        self._last_vision_time = None
 
         # 视觉检测结果订阅（仅视觉模式启用）
         if self._use_vision:
             self._vision_sub = self.create_subscription(
-                PoseArray, '/palletizing/detected_blocks',
+                PoseArray, self._vision_topic,
                 self._vision_callback, 1)
-            self.get_logger().info('Vision mode enabled, waiting for detected_blocks')
+            self.get_logger().info(
+                f'Vision mode enabled, topic={self._vision_topic}, '
+                f'timeout={self._vision_timeout}s')
 
         # Joint state subscriber
         self.joint_state_sub = self.create_subscription(
@@ -196,14 +203,37 @@ class PalletizingTask(Node):
         self.get_logger().info('Planning Scene service ready!')
 
         self.get_logger().info('Waiting for Gazebo services...')
-        self._gazebo_set_state_client.wait_for_service(timeout_sec=5.0)
-        self._gazebo_get_state_client.wait_for_service(timeout_sec=5.0)
-        self.get_logger().info('Gazebo services ready!')
+        if not self._gazebo_set_state_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().warn(
+                '/set_entity_state not available, trying /gazebo/set_entity_state')
+            self._gazebo_set_state_client = self.create_client(
+                SetEntityState, '/gazebo/set_entity_state')
+            if not self._gazebo_set_state_client.wait_for_service(timeout_sec=5.0):
+                self.get_logger().error('Gazebo SetEntityState service not available!')
+        else:
+            self.get_logger().info('Gazebo SetEntityState service ready!')
+
+        if not self._gazebo_get_state_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().warn(
+                '/get_entity_state not available, trying /gazebo/get_entity_state')
+            self._gazebo_get_state_client = self.create_client(
+                GetEntityState, '/gazebo/get_entity_state')
+            if not self._gazebo_get_state_client.wait_for_service(timeout_sec=5.0):
+                self.get_logger().error('Gazebo GetEntityState service not available!')
+        else:
+            self.get_logger().info('Gazebo GetEntityState service ready!')
 
         self.get_logger().info('Waiting for suction services...')
-        self._suction_attach_client.wait_for_service(timeout_sec=5.0)
-        self._suction_detach_client.wait_for_service(timeout_sec=5.0)
-        self.get_logger().info('Suction services ready!')
+        if not self._suction_attach_client.wait_for_service(timeout_sec=10.0):
+            self.get_logger().error(
+                '/suction/attach service not available after 10s!')
+        else:
+            self.get_logger().info('Suction attach service ready!')
+        if not self._suction_detach_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().error(
+                '/suction/detach service not available after 5s!')
+        else:
+            self.get_logger().info('Suction detach service ready!')
 
         # 添加地面碰撞物体
         self._add_ground()
@@ -247,7 +277,15 @@ class PalletizingTask(Node):
                 self._start_palletizing()
 
     def _vision_callback(self, msg):
-        """接收视觉/spawn检测结果（持续更新）"""
+        """接收视觉检测结果
+
+        策略：只在首次收到有效数据时做快照，后续不再更新。
+        原因：机械臂运动时会遮挡相机，持续更新会导致位置错误。
+        """
+        # 快照已采集，忽略后续更新
+        if self._vision_snapshot is not None:
+            return
+
         # 从 header.frame_id 解析 box 名称
         box_names = msg.header.frame_id.split(',')
         if len(box_names) != len(msg.poses):
@@ -255,27 +293,49 @@ class PalletizingTask(Node):
                 f'Vision data mismatch: {len(box_names)} names vs {len(msg.poses)} poses')
             return
 
-        self._detected_poses = {}
+        # 解析视觉数据
+        detected = {}
         for name, pose in zip(box_names, msg.poses):
-            self._detected_poses[name] = [
+            detected[name] = [
                 pose.position.x, pose.position.y, pose.position.z,
                 pose.orientation.x, pose.orientation.y,
                 pose.orientation.z, pose.orientation.w]
 
-        if not self._vision_received:
-            self._vision_received = True
-            positions = ', '.join(
-                f'{n}:({p[0]:.3f},{p[1]:.3f},{p[2]:.3f})'
-                for n, p in sorted(self._detected_poses.items()))
-            self.get_logger().info(f'Vision detected: {positions}')
+        # 检查数据有效性：所有 block 的 x/y 都不能接近 0（未匹配的 block 会被设为 0,0）
+        all_valid = True
+        for name in BLOCK_NAMES[:self.num_boxes]:
+            if name not in detected:
+                all_valid = False
+                break
+            x, y = detected[name][0], detected[name][1]
+            if abs(x) < 0.01 and abs(y) < 0.01:
+                self.get_logger().warn(
+                    f'{name} has invalid position ({x:.3f},{y:.3f}), '
+                    f'waiting for valid vision data')
+                all_valid = False
+                break
 
-            # 如果已经在等待视觉（_auto_start 已创建 _vision_wait_timer），立即启动
-            if self.current_state == self.IDLE and self._use_vision:
-                if hasattr(self, '_vision_wait_timer') and self._vision_wait_timer:
-                    self.destroy_timer(self._vision_wait_timer)
-                    self._vision_wait_timer = None
-                self.get_logger().info('Vision data received, starting palletizing!')
-                self._start_palletizing()
+        if not all_valid:
+            return  # 等待下一帧有效数据
+
+        # 快照：保存首次有效数据
+        self._vision_snapshot = dict(detected)
+        self._detected_poses = dict(detected)
+        self._last_vision_time = self.get_clock().now().nanoseconds / 1e9
+        self._vision_received = True
+
+        positions = ', '.join(
+            f'{n}:({p[0]:.3f},{p[1]:.3f},{p[2]:.3f})'
+            for n, p in sorted(self._vision_snapshot.items()))
+        self.get_logger().info(f'Vision snapshot captured: {positions}')
+
+        # 如果已经在等待视觉，立即启动
+        if self.current_state == self.IDLE and self._use_vision:
+            if hasattr(self, '_vision_wait_timer') and self._vision_wait_timer:
+                self.destroy_timer(self._vision_wait_timer)
+                self._vision_wait_timer = None
+            self.get_logger().info('Vision data received, starting palletizing!')
+            self._start_palletizing()
 
     def _check_vision(self):
         """定时检查视觉检测结果，30秒超时 fallback"""
@@ -325,14 +385,45 @@ class PalletizingTask(Node):
         self.transition(self.GO_HOME)
 
     def _get_block_pose(self, block_name):
-        """获取 block 位姿（优先视觉，fallback 预定义）
+        """获取 block 位姿（使用视觉快照 x/y，fallback 预定义）
+
+        视觉模式：使用启动时采集的快照 x/y，z 和 orientation 使用预定义值。
+        快照在运动前采集，不会因机械臂遮挡而失效。
 
         Returns:
             [x, y, z, qx, qy, qz, qw]
         """
-        if self._use_vision and block_name in self._detected_poses:
-            return self._detected_poses[block_name]
-        return BLOCK_INITIAL_POSES[block_name]
+        # 预定义位姿作为基础
+        base_pose = list(BLOCK_INITIAL_POSES[block_name])
+
+        if not self._use_vision or self._vision_snapshot is None:
+            return base_pose
+
+        # 使用快照中的 x/y
+        if block_name not in self._vision_snapshot:
+            self.get_logger().warn(
+                f'{block_name} not in vision snapshot, using fallback')
+            return base_pose
+
+        detected = self._vision_snapshot[block_name]
+        x, y = detected[0], detected[1]
+
+        # 安全检查：x/y 接近 0 说明数据无效
+        if abs(x) < 0.01 and abs(y) < 0.01:
+            self.get_logger().warn(
+                f'{block_name} vision position invalid ({x:.3f},{y:.3f}), '
+                f'using fallback')
+            return base_pose
+
+        # 使用视觉 x/y，保留预定义的 z 和 orientation
+        vision_pose = list(base_pose)
+        vision_pose[0] = x
+        vision_pose[1] = y
+
+        self.get_logger().info(
+            f'{block_name} pick source=vision, '
+            f'x/y=({x:.3f},{y:.3f}), z={vision_pose[2]:.3f}')
+        return vision_pose
 
     def publish_state(self):
         state_msg = String()
@@ -640,11 +731,25 @@ class PalletizingTask(Node):
                     f'Failed to pre-align {block_name} before attach')
 
         # 3. 调用 /suction/attach 创建 fixed joint
+        # 检查服务是否可用
+        if not self._suction_attach_client.service_is_ready():
+            self.get_logger().error(
+                f'/suction/attach service not ready! '
+                f'Available: {self._suction_attach_client.service_is_ready()}')
+            # 等待服务可用
+            self.get_logger().info('Waiting for /suction/attach service (10s)...')
+            self._suction_attach_client.wait_for_service(timeout_sec=10.0)
+            if not self._suction_attach_client.service_is_ready():
+                self.get_logger().error(
+                    '/suction/attach service still not available after 10s!')
+                self._on_failure()
+                return
+
         self.get_logger().info(f'Calling /suction/attach for {block_name}...')
 
         req = Trigger.Request()
         future = self._suction_attach_client.call_async(req)
-        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=15.0)
 
         result = future.result()
         if result is None:
@@ -726,7 +831,7 @@ class PalletizingTask(Node):
         self.get_logger().info(f'Calling /suction/detach for {block_name}...')
         req = Trigger.Request()
         future = self._suction_detach_client.call_async(req)
-        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
 
         result = future.result()
         if result is None:

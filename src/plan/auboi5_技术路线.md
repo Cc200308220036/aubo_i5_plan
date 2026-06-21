@@ -4,11 +4,99 @@
 
 ## 一、项目概述
 
-基于 ROS2 Humble + MoveIt2 + Gazebo 11 仿真环境，实现 Aubo i5 六轴机械臂配合吸盘末端执行器，完成 4 个物料块（6cm 立方体）从 Pick 区域到 Place 区域的 2×2 一层码垛任务。当前使用伪视觉方案（spawn_boxes_node 直接传递物料块位置），后续将接入真视觉（颜色分割 + 深度图）和 VLM 策略规划。
+基于 ROS2 Humble + MoveIt2 + Gazebo 11 仿真环境，实现 Aubo i5 六轴机械臂配合吸盘末端执行器，完成 4 个物料块（6cm 立方体）从 Pick 区域到 Place 区域的 2×2 一层码垛任务。
+
+系统分两个阶段实现：
+
+| 阶段 | 名称 | 视觉方案 | 抓取坐标来源 | 状态 |
+|------|------|---------|------------|------|
+| **阶段一** | 2×2 伪视觉码垛 | spawn_boxes_node 发布预定义坐标 | `/palletizing/detected_blocks`（spawn 精确坐标） | ✅ 已完成 |
+| **阶段二** | 2×2 纯视觉码垛 | pick_rgbd_camera + AuboRgbdVisionNode | `/palletizing/detected_blocks`（RGB-D 深度几何定位） | 🔧 调试中 |
+
+**当前状态**：阶段二 RGB-D 视觉定位已通过独立测试（`test_vision.py`），检测精度 avg_err ≈ 2~3mm。纯视觉码垛全流程正在调试中，主要问题为吸盘 attach 服务调用超时和 Gazebo SetEntityState 服务名匹配。
 
 ---
 
-## 二、系统架构
+## 二、阶段任务对比
+
+### 2.1 阶段一：2×2 伪视觉码垛
+
+**核心思路**：spawn_boxes_node 生成物料块时已知精确坐标，直接发布到 `/palletizing/detected_blocks`，palletizing_task_node 读取后执行码垛。无需任何相机或视觉算法。
+
+**数据流**：
+```
+spawn_boxes_node
+  ├─ Gazebo SpawnEntity 服务 → 生成 box_0~box_3
+  ├─ 发布 /palletizing/detected_blocks (PoseArray)
+  │   header.frame_id = "box_0,box_1,box_2,box_3"
+  │   poses[i] = (x_spawn, y_spawn, 0.03, qx=0, qy=0, qz=0, qw=1)
+  └─ 发布 /palletizing/spawn_result (String)
+       │
+       ▼
+palletizing_task_node (use_vision:=false)
+  └─ 读取 detected_blocks → 11步状态机 → MoveIt2 规划执行
+```
+
+**特点**：
+- 抓取坐标 100% 精确（直接来自 spawn 位置）
+- 无需相机、无需视觉算法、无需 TF 变换
+- 仅验证机械臂运动规划和吸盘操作的正确性
+- 不适用于真实场景（真实场景中物料位置未知）
+
+### 2.2 阶段二：2×2 纯视觉码垛
+
+**核心思路**：使用 RGB-D 相机获取深度图，通过深度几何视觉定位算法检测物料块位置，替代 spawn_boxes_node 的预定义坐标。
+
+**数据流**：
+```
+Gazebo pick_rgbd_camera
+  ├─ /pick_camera/depth/image_raw (32FC1, BEST_EFFORT)
+  ├─ /pick_camera/rgb/camera_info (RELIABLE)
+  └─ /pick_camera/rgb/image_raw (bgr8, BEST_EFFORT)
+       │
+       ▼
+aubo_rgbd_vision (vision_node.py)
+  ├─ 深度图反投影 → 相机坐标点云
+  ├─ TF 变换 → world 坐标系
+  ├─ ROI 裁剪 + 高度分割 + heightmap + 连通域
+  ├─ 贪心最近邻匹配 → box 名称关联
+  └─ 发布 /palletizing/detected_blocks (PoseArray)
+       │
+       ▼
+palletizing_task_node (use_vision:=true)
+  ├─ 首次收到有效数据时做快照（运动中不再更新，避免遮挡）
+  ├─ 快照 x/y + 预定义 z → 抓取位姿
+  └─ 11步状态机 → MoveIt2 规划执行
+```
+
+**与阶段一的关键区别**：
+
+| 维度 | 阶段一（伪视觉） | 阶段二（纯视觉） |
+|------|----------------|----------------|
+| 坐标来源 | spawn 精确坐标 | RGB-D 深度几何定位 |
+| 定位精度 | 0mm（精确） | ~2-3mm（测试验证） |
+| 需要相机 | 否 | 是（pick_rgbd_camera） |
+| 需要视觉算法 | 否 | 是（深度反投影+高度分割） |
+| 需要 TF 变换 | 否 | 是（optical_frame→world） |
+| 受遮挡影响 | 否 | 是（运动中相机被遮挡） |
+| 适用真实场景 | 否 | 是（方案可迁移） |
+| spawn_boxes 话题 | `/palletizing/detected_blocks` | `/palletizing/spawn_positions`（仅对比用） |
+| palletizing_task 参数 | `use_vision:=false` | `use_vision:=true` |
+
+**阶段二新增/修改的文件**：
+
+| 文件 | 变更 | 说明 |
+|------|------|------|
+| `palletizing.world` | 修改 pick_rgbd_camera 位置 | pitch=π→π/2, z=1.10→1.14, 移除 overhead_camera |
+| `vision_node.py` | 新建 | RGB-D 深度几何视觉定位节点 |
+| `test_vision.py` | 新建 | 独立视觉测试脚本 |
+| `spawn_boxes_node.py` | 修改 | 话题改为 `/palletizing/spawn_positions`，移除 ArUco/TF |
+| `palletizing_task_node.py` | 修改 | 添加视觉快照模式，fallback 逻辑 |
+| `vision_palletizing.launch.py` | 修改 | 添加 vision_node、静态 TF、use_vision:=true |
+
+---
+
+## 三、系统架构
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -17,9 +105,10 @@
 │  │ Aubo i5  │  │box_0 │  │box_1 │  │box_2 │  │box_3 │        │
 │  │ 机械臂    │  │(随机)│  │(随机)│  │(随机)│  │(随机)│        │
 │  └──────────┘  └──────┘  └──────┘  └──────┘  └──────┘        │
-│  ┌──────────────┐                                               │
-│  │overhead_camera│  RGB-D 相机 (1.5m 高度，朝下)                │
-│  └──────────────┘                                               │
+│  ┌──────────────────┐                                           │
+│  │ pick_rgbd_camera │  ← 唯一相机（阶段二）                      │
+│  │ (1.14m,pitch=π/2)│                                           │
+│  └──────────────────┘                                           │
 │       IFRA LinkAttacher (fixed joint)                           │
 └───────┬─────────────────────────────────────────────────────────┘
         │
@@ -30,10 +119,10 @@
 │  │ (状态机主节点)      │  │ (IFRA fixed joint)   │                │
 │  └────┬──────────────┘  └──────────────────────┘                │
 │  ┌────┴──────────────┐  ┌──────────────────────┐                │
-│  │ spawn_boxes_node  │  │ vision_node          │                │
-│  │ (随机spawn+伪视觉) │  │ (ArUco检测，待启用)    │                │
+│  │ spawn_boxes_node  │  │ aubo_rgbd_vision     │                │
+│  │ (随机spawn+位置发布)│  │ (RGB-D几何视觉定位)    │                │
 │  └───────────────────┘  └──────────────────────┘                │
-│       │                                                  │
+│       │                        │                          │
 │  ┌────┴──────────────────────────────────────────────┐   │
 │  │              MoveIt2 move_group                    │   │
 │  │  OMPL(RRTConnect) | CartesianPath | PlanningScene │   │
@@ -47,12 +136,21 @@
 
 ---
 
-## 三、快速启动
+## 四、快速启动
 
-### 方式一：分步启动（推荐，便于调试）
+### 方式一：一键启动（纯视觉模式，推荐）
 
 ```bash
-# 终端1：Gazebo 仿真环境
+cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
+ros2 launch aubo_palletizing vision_palletizing.launch.py
+```
+
+该 launch 文件自动按顺序启动：Gazebo → MoveIt2 → spawn_boxes → suction_controller → 静态TF → aubo_rgbd_vision → palletizing_task(use_vision:=true)
+
+### 方式二：分步启动（便于调试）
+
+```bash
+# 终端1：Gazebo 仿真环境（含 pick_rgbd_camera）
 cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
 ros2 launch aubo_gazebo palletizing.launch.py
 
@@ -60,63 +158,91 @@ ros2 launch aubo_gazebo palletizing.launch.py
 cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
 ros2 launch aubo_moveit_config aubo_moveit.launch.py use_sim_time:=true
 
-# 终端3：随机 spawn 物料块
+# 终端3：spawn 物料块 + 吸盘控制器
 cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
-ros2 run aubo_palletizing spawn_boxes_node
-
-# 终端4：吸盘控制器
-cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
+ros2 run aubo_palletizing spawn_boxes_node && \
 ros2 run aubo_palletizing suction_controller_node
 
-# 终端5：码垛任务（伪视觉模式）
+# 终端4：RGB-D 视觉节点
 cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
-ros2 run aubo_palletizing palletizing_task_node --ros-args -p use_vision:=true
+ros2 run aubo_palletizing vision_node
+
+# 终端5：码垛任务（视觉模式）
+cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
+ros2 run aubo_palletizing palletizing_task_node --ros-args \
+  -p use_vision:=True -p vision_timeout:=10.0
 ```
 
-### 方式二：一键启动
+### 视觉独立测试
 
 ```bash
+# 终端1-3：同上（Gazebo + MoveIt2 + spawn）
+# 终端4：运行视觉测试（30帧采集 + 精度对比）
 cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
-ros2 launch aubo_palletizing vision_palletizing.launch.py
+python3 src/aubo_palletizing/aubo_palletizing/test_vision.py
 ```
 
 ### 启动顺序
 
-1. **Gazebo** → 加载仿真世界、机械臂、相机、IFRA LinkAttacher 插件
+1. **Gazebo** → 加载仿真世界、机械臂、pick_rgbd_camera、IFRA LinkAttacher 插件
 2. **MoveIt2** → 依赖 `/joint_states`，等 Gazebo 完全加载后启动
-3. **spawn_boxes_node** → 随机生成 4 个 box，发布位置到 `/palletizing/detected_blocks`
+3. **spawn_boxes_node** → 随机生成 4 个 box，发布位置到 `/palletizing/spawn_positions`
 4. **suction_controller_node** → 提供 attach/detach 服务
-5. **palletizing_task_node** → 订阅 detected_blocks 获取位置，执行码垛
+5. **静态 TF** → world→pick_rgbd_camera_link→pick_rgbd_camera_optical_frame
+6. **aubo_rgbd_vision** → 订阅 RGB-D 相机，深度几何定位，发布 box x/y 到 `/palletizing/detected_blocks`
+7. **palletizing_task_node** → 订阅 detected_blocks，首次快照视觉 x/y，fallback 到预定义坐标
 
 ### 调试命令
 
 ```bash
-ros2 topic echo /palletizing/spawn_result --once      # spawn 结果
-ros2 topic echo /palletizing/detected_blocks --once   # 视觉检测结果
-ros2 topic echo /palletizing/state                     # 状态机当前状态
-ros2 run tf2_ros tf2_echo world camera_link            # 相机 TF
-ros2 topic list | grep camera                          # 相机话题
-rqt_image_view                                         # 查看相机画面
+# 检查相机话题
+ros2 topic list | grep pick_camera
+# /pick_camera/rgb/image_raw
+# /pick_camera/depth/image_raw
+# /pick_camera/rgb/camera_info
+# /pick_camera/depth/points
+
+# 检查视觉检测结果
+ros2 topic echo /palletizing/detected_blocks --once
+
+# 检查调试图像
+ros2 topic echo /palletizing/debug/heightmap --once
+ros2 topic echo /palletizing/debug/block_mask --once
+ros2 topic echo /palletizing/debug/marked_image --once
+
+# 检查状态机
+ros2 topic echo /palletizing/state
+
+# 检查 TF
+ros2 run tf2_ros tf2_echo world pick_rgbd_camera_optical_frame
+
+# 查看相机画面
+rqt_image_view
 ```
 
 ---
 
-## 四、ROS2 话题与服务
+## 五、ROS2 话题与服务
 
-### 4.1 话题
+### 5.1 话题
 
 | 话题 | 类型 | 发布者 | 订阅者 | 说明 |
 |------|------|--------|--------|------|
-| `/palletizing/detected_blocks` | `PoseArray` | spawn_boxes_node | palletizing_task_node | 物料块位姿（伪视觉） |
+| `/palletizing/detected_blocks` | `PoseArray` | aubo_rgbd_vision | palletizing_task_node | 视觉检测物料块位姿 |
+| `/palletizing/spawn_positions` | `PoseArray` | spawn_boxes_node | aubo_rgbd_vision | spawn 精确坐标（精度对比用） |
 | `/palletizing/spawn_result` | `String` | spawn_boxes_node | - | spawn 结果通知 |
 | `/palletizing/state` | `String` | palletizing_task_node | - | 状态机当前状态 |
-| `/camera/rgb/image_raw` | `Image` | Gazebo 相机插件 | vision_node | RGB 图像 |
-| `/camera/depth/image_raw` | `Image` | Gazebo 相机插件 | vision_node | 深度图 |
-| `/camera/rgb/camera_info` | `CameraInfo` | Gazebo 相机插件 | vision_node | 相机内参 |
+| `/pick_camera/rgb/image_raw` | `Image` | Gazebo (libgazebo_ros_camera.so) | aubo_rgbd_vision | Pick 区域 RGB 图像 (bgr8) |
+| `/pick_camera/depth/image_raw` | `Image` | Gazebo (libgazebo_ros_camera.so) | aubo_rgbd_vision | Pick 区域深度图 (32FC1) |
+| `/pick_camera/rgb/camera_info` | `CameraInfo` | Gazebo (libgazebo_ros_camera.so) | aubo_rgbd_vision | Pick 相机内参 (RELIABLE QoS) |
+| `/pick_camera/depth/points` | `PointCloud2` | Gazebo (libgazebo_ros_camera.so) | - | Pick 区域点云 |
+| `/palletizing/debug/heightmap` | `Image` | aubo_rgbd_vision | - | 高程图可视化 |
+| `/palletizing/debug/block_mask` | `Image` | aubo_rgbd_vision | - | 物料块掩码 |
+| `/palletizing/debug/marked_image` | `Image` | aubo_rgbd_vision | - | 标注图像 |
 | `/joint_states` | `JointState` | ros2_control | palletizing_task_node | 关节状态 |
 | `/model_states` | `ModelStates` | Gazebo | suction_controller_node | 模型位置 |
 
-### 4.2 服务
+### 5.2 服务
 
 | 服务 | 类型 | 提供者 | 说明 |
 |------|------|--------|------|
@@ -131,22 +257,25 @@ rqt_image_view                                         # 查看相机画面
 | `/compute_cartesian_path` | `GetCartesianPath` | MoveIt2 | 笛卡尔路径计算 |
 | `/apply_planning_scene` | `ApplyPlanningScene` | MoveIt2 | 更新碰撞场景 |
 
-### 4.3 TF 树
+### 5.3 TF 树
 
 ```
 world
 ├── base_link → shoulder_Link → upperArm_Link → foreArm_Link → wrist1_Link → wrist2_Link → wrist3_Link → ee_link
 │                                                                                                        → suction_cup_link → suction_tip_link
-└── camera_link (静态 TF，由 spawn_boxes_node 发布)
-    位置: (0.40, -0.15, 1.5)
-    朝向: pitch=π (朝下)，四元数=(0, 1, 0, 0)
+└── pick_rgbd_camera_link (静态 TF，由 vision_node / launch 发布)
+    位置: (0.58, -0.15, 1.14)
+    朝向: pitch=π/2 (垂直朝下)，四元数=(0, 0.7071, 0, 0.7071)
+    └── pick_rgbd_camera_optical_frame (静态 TF)
+        旋转: link→optical 标准旋转
+        四元数=(-0.5, 0.5, -0.5, 0.5)
 ```
 
 ---
 
-## 五、硬件模型
+## 六、硬件模型
 
-### 5.1 机械臂：Aubo i5
+### 6.1 机械臂：Aubo i5
 
 - **类型**：6 轴协作机械臂
 - **关节链**：`base_link → shoulder_Link → upperArm_Link → foreArm_Link → wrist1_Link → wrist2_Link → wrist3_Link → ee_link`
@@ -154,7 +283,7 @@ world
 - **Home 位置**：所有关节角度为 0°，机械臂竖直向上
 - **URDF**：`aubo_description/urdf/aubo_i5.urdf.xacro`，通过 xacro 宏系统生成
 
-### 5.2 吸盘末端执行器
+### 6.2 吸盘末端执行器
 
 URDF 定义在 `aubo_description/urdf/xacro/inc/suction_cup.xacro`：
 
@@ -170,7 +299,7 @@ ee_link (wrist3_Link末端)
 - **TCP 统一为 `suction_tip_link`**：MoveIt IK 目标、Planning Scene attached object、Gazebo 吸附点全部以此为基准
 - 启用时通过 xacro 参数 `use_suction_cup:=true` 加载
 
-### 5.3 物料块
+### 6.3 物料块
 
 - **尺寸**：0.06m × 0.06m × 0.06m（6cm 立方体）
 - **命名**：box_0 ~ box_3（与 ArUco marker ID 对应）
@@ -180,32 +309,45 @@ ee_link (wrist3_Link末端)
 - **位置**：随机生成（spawn_boxes_node），区域 x∈[0.25,0.55], y∈[-0.30,-0.05]，最小间距 0.10m
 - **SDF 模型**：`aubo_gazebo/models/box/model.sdf`，碰撞尺寸 0.1m（含 padding）
 
-### 5.4 俯视 RGB-D 相机
+### 6.4 Pick 区域 RGB-D 相机（pick_rgbd_camera）
 
-- **位置**：(0.40, -0.15, 1.5)，Pick 区域中心正上方 1.5m
-- **朝向**：pitch=π（朝下），z 轴指向世界 -z 方向
-- **参数**：640×480, FOV 60°, 10Hz
-- **话题**：`/camera/rgb/image_raw`, `/camera/depth/image_raw`, `/camera/rgb/camera_info`
+- **位置**：(0.58, -0.15, 1.14)，Pick 区域上方 1.14m
+- **朝向**：pitch=π/2（垂直朝下），z 轴指向世界 -z 方向
+- **参数**：640×480, FOV 60°, 10Hz, 深度范围 0.1~2.0m
+- **Gazebo 插件**：`libgazebo_ros_camera.so`（`<sensor type="depth">`，ROS2 Humble 不含 openni_kinect）
+- **SDF 配置要点**：
+  - `<sensor type="depth">` + `<depth_camera/>` 标签
+  - 图像格式 `B8G8R8`（非 R8G8B8）
+  - 话题重映射：`pick_camera/image_raw→rgb/image_raw`，`pick_camera/depth/image_raw→depth/image_raw` 等
+  - `frame_name` 设为 `pick_rgbd_camera_optical_frame`
+- **话题**：`/pick_camera/rgb/image_raw`, `/pick_camera/depth/image_raw`, `/pick_camera/rgb/camera_info`, `/pick_camera/depth/points`
+- **QoS**：camera_info 使用 RELIABLE，image 使用 BEST_EFFORT
+- **TF frame**：`pick_rgbd_camera_optical_frame`（通过静态 TF 发布）
+- **TF 变换链**：
+  - world → pick_rgbd_camera_link：平移(0.58, -0.15, 1.14)，旋转 q=(0, 0.7071, 0, 0.7071)（pitch=π/2）
+  - pick_rgbd_camera_link → pick_rgbd_camera_optical_frame：平移(0,0,0)，旋转 q=(-0.5, 0.5, -0.5, 0.5)（link→optical 标准旋转）
 - **定义位置**：`palletizing.world` 中直接定义
+- **用途**：RGB-D 深度几何视觉定位，aubo_rgbd_vision 订阅
+- **实测精度**：avg_err ≈ 2~3mm（与 spawn 精确坐标对比）
 
 ---
 
-## 六、场景布局
+## 七、场景布局
 
-### 6.1 坐标系
+### 7.1 坐标系
 
 - **world 原点**：机械臂 base_link 位置，地面 z=0
 - **物料块中心 z**：`BOX_HALF = 0.03m`（放在地面上）
 - **物料块顶部 z**：`BOX_TOP_Z = 0.06m`
 
-### 6.2 Pick 区域
+### 7.2 Pick 区域
 
 物料块由 spawn_boxes_node 随机生成，区域范围：
 - x: [0.25, 0.55]
 - y: [-0.30, -0.05]
 - 最小间距：0.10m（中心距）
 
-### 6.3 Place 区域（2×2 码放）
+### 7.3 Place 区域（2×2 码放）
 
 | 物料块 | x (m) | y (m) | z (m) |
 |--------|-------|-------|-------|
@@ -216,7 +358,7 @@ ee_link (wrist3_Link末端)
 
 间距 = 0.06m（紧密排列，空间利用率优先）
 
-### 6.4 各阶段高度
+### 7.4 各阶段高度
 
 | 阶段 | z 坐标 (m) | 说明 |
 |------|-----------|------|
@@ -231,7 +373,7 @@ ee_link (wrist3_Link末端)
 
 ---
 
-## 七、末端执行器朝向
+## 八、末端执行器朝向
 
 吸盘沿 `ee_link` 的 z 轴延伸。要使吸盘从上而下接触物料，需要 `ee_link` 的 z 轴指向 base 坐标系的 -z 方向（朝下）。
 
@@ -251,7 +393,7 @@ EE_TO_TIP_OFFSET = 0.0  # 不再需要偏移
 
 ---
 
-## 八、状态机流程
+## 九、状态机流程
 
 对每个物料块执行以下流程：
 
@@ -277,9 +419,9 @@ GO_HOME(仅首次) → PRE_GRASP → GRASP → ATTACH → LIFT → PRE_PLACE →
 
 ---
 
-## 九、运动规划技术细节
+## 十、运动规划技术细节
 
-### 9.1 OMPL 规划
+### 10.1 OMPL 规划
 
 **适用步骤**：GO_HOME、PRE_GRASP（仅第 1 块）
 
@@ -306,7 +448,7 @@ goal_bias: 0.1
 delay_collision_checking: 1
 ```
 
-### 9.2 笛卡尔直线规划
+### 10.2 笛卡尔直线规划
 
 **适用步骤**：GRASP、LIFT、PLACE、RETREAT、PRE_PLACE、PRE_GRASP（第 2 块起）
 
@@ -331,7 +473,7 @@ NO_OMPL_FALLBACK_STATES = {'GRASP', 'PLACE'}  # 必须垂直直线运动
 
 **TCP 到位检查**：GRASP/PLACE 执行后验证 `suction_tip_link` 实际 z 坐标，误差 < 6mm。
 
-### 9.3 关节空间规划
+### 10.3 关节空间规划
 
 **适用步骤**：GO_HOME
 
@@ -339,9 +481,9 @@ NO_OMPL_FALLBACK_STATES = {'GRASP', 'PLACE'}  # 必须垂直直线运动
 
 ---
 
-## 十、吸盘绑定机制
+## 十一、吸盘绑定机制
 
-### 10.1 IFRA LinkAttacher
+### 11.1 IFRA LinkAttacher
 
 通过 Gazebo fixed joint 物理绑定，不模拟真空吸附：
 - **绑定**：创建 fixed joint，物理引擎自动跟随，无震荡
@@ -349,7 +491,7 @@ NO_OMPL_FALLBACK_STATES = {'GRASP', 'PLACE'}  # 必须垂直直线运动
 
 **IFRA LinkAttacher 使用全局变量 `IsAttached`**，一次只能绑定一个 joint，符合码垛场景。
 
-### 10.2 Attach 流程
+### 11.2 Attach 流程
 
 1. **安全 detach**：先调用 `/suction/detach` 确保吸盘空闲（防止残留绑定导致 "already attached"）
 2. **临时移除碰撞体**：移除当前 box 和已放置 box 的碰撞体，避免 MoveIt 误判
@@ -359,7 +501,7 @@ NO_OMPL_FALLBACK_STATES = {'GRASP', 'PLACE'}  # 必须垂直直线运动
 6. **恢复碰撞体**：恢复之前临时移除的已放置 box 碰撞体
 7. **延迟 1.0s**：确保 Gazebo attach 稳定后进入 LIFT
 
-### 10.3 Detach 流程
+### 11.3 Detach 流程
 
 1. **SetEntityState 精确放置**：box 仍被固定，先定位到目标位置
 2. **调用 `/suction/detach`**：删除 fixed joint，box 恢复重力
@@ -367,7 +509,7 @@ NO_OMPL_FALLBACK_STATES = {'GRASP', 'PLACE'}  # 必须垂直直线运动
 4. **GetEntityState 验证**：检查放置位置误差
 5. **MoveIt2 更新**：解绑 + 添加到目标位置作为 world collision object
 
-### 10.4 Suction Controller 关键参数
+### 11.4 Suction Controller 关键参数
 
 ```python
 robot_model_name = 'aubo'        # Gazebo 中机器人模型名
@@ -381,9 +523,9 @@ ATTACH_Z_THRESHOLD = 0.02        # z 误差阈值 20mm
 
 ---
 
-## 十一、碰撞体管理策略
+## 十二、碰撞体管理策略
 
-### 11.1 临时移除规则
+### 12.1 临时移除规则
 
 | 阶段 | 移除对象 | 原因 |
 |------|---------|------|
@@ -393,24 +535,251 @@ ATTACH_Z_THRESHOLD = 0.02        # z 误差阈值 20mm
 | PLACE | 已放置 box | attached box 与相邻 box 间距小，MoveIt padding 误判 |
 | RETREAT | 已放置 box | 垂直上升时可能碰撞检测冲突 |
 
-### 11.2 恢复时机
+### 12.2 恢复时机
 
 - **已放置 box**：在 ATTACH 成功后恢复（`_restore_placed_blocks`）
 - **所有临时移除**：在 DETACH 完成后恢复（`_restore_all_temp_blocks`）
 
 ---
 
-## 十二、伪视觉机制
+## 十三、RGB-D 相机视觉方案
 
-### 12.1 当前方案
+### 13.1 方案概述
 
-spawn_boxes_node 同时承担两个角色：
-1. **随机生成器**：生成随机位置并 spawn box 到 Gazebo
-2. **伪视觉**：将 spawn 位置发布到 `/palletizing/detected_blocks`（PoseArray 格式）
+采用 **RGB-D 深度几何视觉定位**方案，仅基于深度图和几何特征（不使用颜色分割、不使用 ArUco 标记），通过深度图反投影→坐标变换→高度分割→连通域分析，实现物料块中心 x/y 坐标的检测。
 
-palletizing_task_node 订阅该话题获取 box 位置，而非使用写死的 `BLOCK_INITIAL_POSES`。
+**核心设计原则**：
+- 视觉只负责定位 Pick 区域物料块的 x/y 坐标
+- z 固定为 0.03m（BOX_HALF），抓取高度由 palletizing_task_node 中 GRASP_Z 控制
+- 放置位置由代码直接指定，不依赖视觉
+- 不改变 MoveIt2 规划、CartesianPath、suction attach/detach 逻辑
 
-### 12.2 PoseArray 编码规则
+### 13.2 RGB-D 相机配置
+
+**Gazebo 模型**：`pick_rgbd_camera`（palletizing.world 中定义）
+
+**SDF 关键参数**：
+```xml
+<model name="pick_rgbd_camera">
+  <static>true</static>
+  <!-- 位置：Pick区域上方1.14m，pitch=π/2垂直朝下看 -->
+  <pose>0.58 -0.15 1.14 0.00000 1.57080 0.00000</pose>
+  <link name="pick_rgbd_camera_link">
+    <sensor name="pick_camera_sensor" type="depth">
+      <always_on>true</always_on>
+      <update_rate>10</update_rate>
+      <camera>
+        <horizontal_fov>1.047</horizontal_fov>
+        <image>
+          <width>640</width>
+          <height>480</height>
+          <format>B8G8R8</format>
+        </image>
+        <depth_camera/>
+        <clip>
+          <near>0.1</near>
+          <far>2.0</far>
+        </clip>
+      </camera>
+      <plugin name="pick_camera_plugin" filename="libgazebo_ros_camera.so">
+        <ros>
+          <namespace>/pick_camera</namespace>
+          <remapping>pick_camera/image_raw:=rgb/image_raw</remapping>
+          <remapping>pick_camera/depth/image_raw:=depth/image_raw</remapping>
+          <remapping>pick_camera/camera_info:=rgb/camera_info</remapping>
+          <remapping>pick_camera/depth/camera_info:=depth/camera_info</remapping>
+          <remapping>pick_camera/points:=depth/points</remapping>
+        </ros>
+        <camera_name>pick_camera</camera_name>
+        <frame_name>pick_rgbd_camera_optical_frame</frame_name>
+        <min_depth>0.1</min_depth>
+        <max_depth>2.0</max_depth>
+      </plugin>
+    </sensor>
+  </link>
+</model>
+```
+
+**Gazebo 插件说明**：`libgazebo_ros_camera.so`（`<sensor type="depth">`）
+- ROS2 Humble 不包含 `libgazebo_ros_openni_kinect.so`，必须使用此插件
+- 基于 GPU 深度缓冲区渲染深度图（非射线碰撞检测）
+- `ground_plane` 不被深度渲染检测（无限平面无 visual mesh），但物料块有 visual mesh 可被检测
+
+**发布话题**：
+| 话题 | 类型 | QoS | 说明 |
+|------|------|-----|------|
+| `/pick_camera/rgb/image_raw` | `Image(bgr8)` | BEST_EFFORT | RGB 图像 |
+| `/pick_camera/depth/image_raw` | `Image(32FC1)` | BEST_EFFORT | 深度图（单位 m） |
+| `/pick_camera/rgb/camera_info` | `CameraInfo` | RELIABLE | 相机内参 |
+| `/pick_camera/depth/points` | `PointCloud2` | BEST_EFFORT | 点云 |
+
+### 13.3 坐标系与 TF 变换
+
+**TF 变换链**：
+
+```
+world
+└── pick_rgbd_camera_link          ← 静态 TF（vision_node 或 launch 发布）
+    位置: (0.58, -0.15, 1.14)
+    旋转: q=(0, 0.7071, 0, 0.7071)  ← pitch=π/2（垂直朝下）
+    │
+    └── pick_rgbd_camera_optical_frame  ← 静态 TF
+        位置: (0, 0, 0)
+        旋转: q=(-0.5, 0.5, -0.5, 0.5)  ← link→optical 标准旋转
+```
+
+**坐标系说明**：
+- `pick_rgbd_camera_link`：相机物理安装坐标系，pitch=π/2 表示绕 Y 轴旋转 90°（从水平变为垂直朝下）
+- `pick_rgbd_camera_optical_frame`：光学坐标系（x右, y下, z前=朝下），深度图数据在此坐标系下
+- 深度图反投影得到的点云在 optical_frame 下，需通过 TF 变换到 world 坐标系
+
+**静态 TF 发布方式**（二选一）：
+1. vision_node 启动时自动发布（`StaticTransformBroadcaster`）
+2. launch 文件中通过 `Node(package='tf2_ros', executable='static_transform_publisher', ...)` 发布
+
+### 13.4 视觉节点处理流程
+
+**节点**：`aubo_rgbd_vision`（`vision_node.py` → `AuboRgbdVisionNode`）
+
+**订阅策略**：单独订阅深度图、相机信息和 RGB 图像（非 message_filters 同步）
+- 原因：Gazebo 相机插件发布图像话题 QoS 为 BEST_EFFORT，与 `ApproximateTimeSynchronizer` 存在兼容性问题，导致数据无法同步
+- 方案：在深度图回调中处理，使用最新缓存的 CameraInfo 和 RGB 图像
+
+**处理流程**：
+
+```
+深度图回调 (_depth_cb)
+  │
+  ├─ 1. 深度图转 float32（16UC1÷1000 或 32FC1 直接使用）
+  │
+  ├─ 2. CameraInfo 内参反投影 → 相机坐标点云
+  │     对每个有效深度像素 (u,v)：
+  │       z_cam = depth[v,u]
+  │       x_cam = (u - cx) * z_cam / fx
+  │       y_cam = (v - cy) * z_cam / fy
+  │
+  ├─ 3. TF 变换：pick_rgbd_camera_optical_frame → world
+  │     将点云从相机坐标系转换到世界坐标系
+  │
+  ├─ 4. ROI 裁剪（world 坐标系）
+  │     x: [0.20, 0.60]  （覆盖 spawn 范围 [0.25,0.55]，留余量）
+  │     y: [-0.35, 0.00] （覆盖 spawn 范围 [-0.30,-0.05]，留余量）
+  │     z: [-0.01, 0.12]
+  │
+  ├─ 5. 高度阈值分割
+  │     保留 0.015 < z < 0.080 的点（去除地面 z≈0 和过高点）
+  │
+  ├─ 6. 投影为俯视 heightmap
+  │     分辨率 2mm，每个像素记录该 (x,y) 位置的最高 z 值
+  │
+  ├─ 7. 形态学 open/close 去噪 → 连通域分析
+  │     connectedComponentsWithStats
+  │     面积过滤：150 < area < 1800（理论 ~900 像素）
+  │
+  ├─ 8. 计算每个连通域的中心 (cx, cy) → world 坐标
+  │
+  ├─ 9. 贪心最近邻匹配
+  │     将检测到的位置与 BLOCK_NAMES 关联
+  │     使用 spawn_positions 话题的精确坐标作为参考
+  │
+  └─ 10. 发布 PoseArray 到 /palletizing/detected_blocks
+        header.frame_id = "box_0,box_1,box_2,box_3"
+        poses[i] = (x, y, 0.03, qx=0, qy=0, qz=0, qw=1)
+```
+
+**关键参数**：
+```python
+# Pick ROI（world 坐标系，单位 m）
+ROI_X_MIN, ROI_X_MAX = 0.20, 0.60
+ROI_Y_MIN, ROI_Y_MAX = -0.35, 0.00
+ROI_Z_MIN, ROI_Z_MAX = -0.01, 0.12
+
+# 物料块高度阈值（world z）
+HEIGHT_MIN = 0.015   # 地面 z≈0，物料块 z≈0.03~0.06
+HEIGHT_MAX = 0.080
+
+# Heightmap 分辨率
+HEIGHTMAP_RES = 0.002  # 2mm
+
+# 连通域面积范围
+AREA_MIN = 150         # box 0.06×0.06m → 理论 ~900 像素
+AREA_MAX = 1800
+
+# 预期检测 box 数量
+EXPECTED_BOXES = 4
+```
+
+**调试话题**：
+| 话题 | 类型 | 说明 |
+|------|------|------|
+| `/palletizing/debug/heightmap` | `Image` | 高程图可视化 |
+| `/palletizing/debug/block_mask` | `Image` | 物料块掩码 |
+| `/palletizing/debug/marked_image` | `Image` | 标注图像（RGB + 检测框） |
+
+### 13.5 视觉数据快照策略
+
+**问题**：机械臂运动时会遮挡相机视野，持续更新视觉数据会导致检测位置错误。
+
+**解决方案**：palletizing_task_node 采用**快照策略**——只在首次收到有效视觉数据时做快照，运动过程中不再更新。
+
+```python
+def _vision_callback(self, msg):
+    """接收视觉检测结果
+    策略：只在首次收到有效数据时做快照，后续不再更新。
+    """
+    if self._vision_snapshot is not None:
+        return  # 快照已采集，忽略后续更新
+
+    # 解析并验证数据有效性
+    # 所有 block 的 x/y 都不能接近 0（未匹配的 block 会被设为 0,0）
+    ...
+
+    # 快照：保存首次有效数据
+    self._vision_snapshot = dict(detected)
+    self._vision_received = True
+```
+
+**数据有效性检查**：
+- 所有 block 的 x/y 不能接近 0（未匹配的 block 位置会被设为 (0,0)）
+- 检测数量必须与预期一致
+
+**fallback 逻辑**：
+- 若视觉快照中某 block 位置无效（x/y≈0），回退到 `BLOCK_INITIAL_POSES` 预定义坐标
+- 若视觉数据超时（10s），回退到预定义坐标
+
+### 13.6 独立视觉测试
+
+**脚本**：`test_vision.py`（`VisionTester` 节点）
+
+**功能**：
+1. 采集 30 帧视觉数据，每帧输出检测数量和位置
+2. 与 spawn 位置对比，计算误差
+3. 30 帧后输出汇总报告：检测成功率、位置标准差、平均/最大误差
+
+**运行方式**：
+```bash
+# 终端1-3：Gazebo + MoveIt2 + spawn_boxes
+# 终端4：视觉测试
+cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
+python3 src/aubo_palletizing/aubo_palletizing/test_vision.py
+```
+
+**实测结果**：avg_err ≈ 2~3mm，满足抓取需求。
+
+### 13.7 深度传感器技术说明
+
+**ground_plane 不被检测的原因**：
+- `libgazebo_ros_camera.so` 基于 GPU 深度缓冲区渲染，需要模型有 visual mesh
+- Gazebo `ground_plane` 只有无限平面碰撞体（物理引擎用），无有限 visual mesh
+- 深度射线穿过 ground_plane，返回 inf 或远处环境距离
+
+**为什么当前方案可行**：
+- 物料块（box model）有 visual mesh，可被深度渲染检测
+- 相机 pitch=π/2 垂直朝下，深度图可获取物料块表面深度
+- 通过高度阈值分割（z > 0.015m）去除地面噪声，保留物料块点云
+- 不依赖地面深度数据，仅依赖物料块本身的深度信息
+
+### 13.8 PoseArray 编码规则
 
 ```python
 # header.frame_id 存放 box 名称（逗号分隔）
@@ -419,26 +788,43 @@ msg.header.frame_id = 'box_0,box_1,box_2,box_3'
 msg.poses = [pose_box_0, pose_box_1, pose_box_2, pose_box_3]
 ```
 
-### 12.3 视觉模式启动
+### 13.9 视觉模式集成（palletizing_task_node）
 
-```bash
-ros2 run aubo_palletizing palletizing_task_node --ros-args -p use_vision:=true
+**新增参数**：
+```python
+use_vision: bool = True          # 是否启用视觉模式
+vision_timeout: float = 10.0     # 视觉数据超时（秒），从1.0s增加到10.0s
+vision_topic: str = '/palletizing/detected_blocks'
 ```
 
-- 收到视觉数据后自动启动码垛
-- 30 秒超时后 fallback 到预定义位姿
-- `_get_block_pose()` 优先使用视觉位姿，fallback 到 `BLOCK_INITIAL_POSES`
-- `_fallback_to_ompl()` 中也通过 `_get_block_pose()` 获取位置，确保视觉模式下路径回退正确
+**`_get_block_pose(block_name)` 逻辑**：
+- 视觉模式 + 快照可用 → 使用视觉 x/y，保留预定义 z 和 orientation
+- 快照位置无效（x/y≈0）→ fallback 到 `BLOCK_INITIAL_POSES`
+- 非视觉模式 → 直接使用 `BLOCK_INITIAL_POSES`
 
-### 12.4 vision_node 状态
+**日志输出**：
+```
+Vision snapshot captured: box_0:(0.350,-0.200,0.030), box_1:...
+box_0 pick source=vision, x/y=(0.350,-0.200), z=0.030
+# 或
+box_0 not in detected_poses, using fallback
+```
 
-vision_node（ArUco 检测）已实现但当前未启用，原因：
-- Gazebo 中 ArUco 标记材质路径未正确配置，标记不可见
-- 相机深度图在无头模式下可能不可用
+### 13.10 spawn_boxes_node 角色变化
+
+| 阶段 | 发布话题 | 说明 |
+|------|---------|------|
+| 阶段一（伪视觉） | `/palletizing/detected_blocks` | 直接提供抓取坐标 |
+| 阶段二（纯视觉） | `/palletizing/spawn_positions` | 仅用于精度对比，不参与抓取 |
+
+阶段二的 spawn_boxes_node：
+- 移除了 ArUco 标记和相机 TF 相关代码
+- 话题从 `/palletizing/detected_blocks` 改为 `/palletizing/spawn_positions`
+- aubo_rgbd_vision 订阅此话题，用于贪心最近邻匹配和精度对比
 
 ---
 
-## 十三、关节限制配置
+## 十四、关节限制配置
 
 MoveIt2 关节限制由三层配置决定（优先级从低到高）：
 
@@ -482,9 +868,9 @@ self._move_group.set_max_acceleration_scaling_factor(0.1)
 
 ---
 
-## 十四、MoveIt2 配置
+## 十五、MoveIt2 配置
 
-### 14.1 运动学求解器
+### 15.1 运动学求解器
 
 文件：`aubo_moveit_config/config/kinematics.yaml`
 
@@ -496,7 +882,7 @@ manipulator:
     kinematics_solver_attempts: 5
 ```
 
-### 14.2 SRDF 语义机器人描述
+### 15.2 SRDF 语义机器人描述
 
 文件：`aubo_moveit_config/config/aubo_i5.srdf`
 
@@ -507,7 +893,7 @@ manipulator:
 
 > 注意：SRDF 中 manipulator chain 的 tip_link 是 `ee_link`，但代码中 IK 目标统一使用 `suction_tip_link`。
 
-### 14.3 OMPL 规划器配置
+### 15.3 OMPL 规划器配置
 
 文件：`aubo_moveit_config/config/ompl_planning.yaml`
 
@@ -515,7 +901,7 @@ manipulator:
 - 可用规划器：SBL, EST, LBKPIECE, BKPIECE, KPIECE, RRT, RRTConnect, RRTstar, TRRT, PRM, PRMstar
 - `longest_valid_segment_fraction: 0.01`
 
-### 14.4 控制器配置
+### 15.4 控制器配置
 
 文件：`aubo_moveit_config/config/moveit_controllers.yaml`
 
@@ -529,7 +915,7 @@ joint_trajectory_controller:
   joints: [shoulder_joint, foreArm_joint, upperArm_joint, wrist1_joint, wrist2_joint, wrist3_joint]
 ```
 
-### 14.5 Pilz 笛卡尔限制
+### 15.5 Pilz 笛卡尔限制
 
 文件：`aubo_moveit_config/config/pilz_cartesian_limits.yaml`
 
@@ -543,18 +929,18 @@ cartesian_limits:
 
 ---
 
-## 十五、Gazebo 仿真配置
+## 十六、Gazebo 仿真配置
 
-### 15.1 World 文件
+### 16.1 World 文件
 
 文件：`aubo_gazebo/worlds/palletizing.world`
 
 - 物理引擎：ODE，步长 0.001s
 - 插件：`gazebo_ros_state`（SetEntityState/GetEntityState）、`gazebo_link_attacher`（IFRA LinkAttacher）
-- 场景：地面 + 俯视相机（overhead_camera）
+- 场景：地面 + pick_rgbd_camera
 - box 不在 world 中写死，由 spawn_boxes_node 动态生成
 
-### 15.2 ros2_control 配置
+### 16.2 ros2_control 配置
 
 文件：`aubo_gazebo/config/aubo_controllers.yaml`
 
@@ -577,7 +963,7 @@ joint_trajectory_controller:
     allow_partial_joints_goal: false
 ```
 
-### 15.3 Launch 启动链
+### 16.3 Launch 启动链
 
 `palletizing.launch.py` 启动顺序：
 1. 设置 `GAZEBO_MODEL_PATH` 和 `GAZEBO_PLUGIN_PATH`
@@ -589,7 +975,7 @@ joint_trajectory_controller:
 
 ---
 
-## 十六、关键设计决策
+## 十七、关键设计决策
 
 | 决策 | 原因 |
 |------|------|
@@ -600,13 +986,17 @@ joint_trajectory_controller:
 | 碰撞体临时移除 | MoveIt 碰撞 padding 过于保守，紧密排列时误判碰撞 |
 | 双次 SetEntityState 放置 | detach 后重新定位，防止物理碰撞导致 box 弹开 |
 | 伪视觉方案 | ArUco 在 Gazebo 中不可见，spawn 位置直传更可靠 |
+| RGB-D 插件选择 | ROS2 Humble 无 openni_kinect，使用 libgazebo_ros_camera.so + depth sensor |
+| optical_frame 单位四元数 | pitch=π 时深度数据已在光学坐标系，与 link_frame 方向一致 |
+| camera_info RELIABLE QoS | Gazebo 插件默认 RELIABLE 发布，必须匹配 |
+| vision_node 自动发布 TF | 避免依赖外部 static_transform_publisher 延迟 |
 | BLOCK_NAMES 从 box_0 开始 | 与 ArUco marker ID 对应（0~3） |
 | wrist3_Link 作为 attach link | Gazebo 物理引擎合并 fixed joint 子 link，suction_cup/tip 不独立存在 |
 | KDL 运动学求解器 | MoveIt2 默认数值 IK，适用于 6 轴机械臂 |
 
 ---
 
-## 十七、项目目录与文件说明
+## 十八、项目目录与文件说明
 
 > 以下仅列出与码垛系统直接相关的核心文件，不含 plan 文件夹。
 
@@ -617,7 +1007,7 @@ joint_trajectory_controller:
 | `aubo_palletizing/palletizing_task_node.py` | 状态机主节点，控制 11 步码垛流程（规划、抓取、放置、状态转换） |
 | `aubo_palletizing/suction_controller_node.py` | 吸盘控制器节点，通过 IFRA LinkAttacher 实现 box 的物理绑定/解绑 |
 | `aubo_palletizing/spawn_boxes_node.py` | 随机生成物料块并 spawn 到 Gazebo，同时发布位置作为伪视觉输入 |
-| `aubo_palletizing/vision_node.py` | 视觉检测节点（ArUco 标记识别，当前未启用） |
+| `aubo_palletizing/vision_node.py` | RGB-D 深度几何视觉定位节点（AuboRgbdVisionNode），订阅 Pick 区域相机，基于 heightmap 分割 box 并输出 x/y |
 | `aubo_palletizing/pallet_positions.py` | 码垛参数定义模块（位置、高度、朝向、关节名等常量） |
 | `config/palletizing_params.yaml` | 码垛参数配置文件（box 数量、尺寸、层数、行列） |
 | `launch/palletizing.launch.py` | 非视觉码垛启动文件（spawn 固定位置 box + task_node） |
@@ -695,12 +1085,18 @@ joint_trajectory_controller:
 
 ---
 
-## 十八、下一阶段规划
+## 十九、下一阶段规划
+
+### 当前阶段（阶段二）待解决问题
+
+1. **纯视觉码垛全流程验证**：视觉定位精度已通过（avg_err ≈ 2~3mm），吸盘控制器单独启动时已能正常完成码垛全流程，需验证视觉模式下的完整流程
+2. **Gazebo SetEntityState 服务名匹配**：`/set_entity_state` 和 `/gazebo/set_entity_state` 两种服务名需自适应（已实现自动切换）
+
+### 未来阶段规划
 
 详见 `src/plan/VLM+RL_plan.md`：
 
-1. **真视觉定位**：颜色分割 + 深度图，替代伪视觉
-2. **VLM 策略规划**：Qwen2.5-VL 场景理解 + 码垛策略
-3. **遮挡处理**：深度图遮挡检测 + 拓扑排序抓取顺序
-4. **RL 精密放置**：SAC 算法微调末端，实现紧密贴合
-5. **系统集成**：VLM 规划 → MoveIt2 粗定位 → RL 精放置
+1. **VLM 策略规划**：Qwen2.5-VL 场景理解 + 码垛策略
+2. **遮挡处理**：深度图遮挡检测 + 拓扑排序抓取顺序
+3. **RL 精密放置**：SAC 算法微调末端，实现紧密贴合
+4. **系统集成**：VLM 规划 → MoveIt2 粗定位 → RL 精放置

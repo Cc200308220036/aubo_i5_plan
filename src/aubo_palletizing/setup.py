@@ -34,6 +34,7 @@ setup(
             'suction_controller_node = aubo_palletizing.suction_controller_node:main',
             'spawn_boxes_node = aubo_palletizing.spawn_boxes_node:main',
             'vision_node = aubo_palletizing.vision_node:main',
+            'adjust_camera = aubo_palletizing.adjust_camera:main',
         ],
     },
 )

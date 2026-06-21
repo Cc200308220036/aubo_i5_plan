@@ -3,14 +3,8 @@
 
 功能：
 1. 在机械臂可达区域随机生成4个box位置
-2. 通过Gazebo SpawnEntity服务动态spawn box（带ArUco标记）
-3. 发布 world→camera_link 静态TF
-4. 发布 /palletizing/spawn_result 通知码垛节点
-
-ArUco标记方案：
-  每个box顶面贴一个ArUco标记（ID=0~3）
-  使用 DICT_4X4_50 字典（4×4位，50个标记，足够4个box）
-  标记尺寸 0.04m × 0.04m（box顶面0.06m内）
+2. 通过Gazebo SpawnEntity服务动态spawn box
+3. 发布 /palletizing/spawn_positions 通知视觉节点（用于精度对比）
 """
 import math
 import random
@@ -18,10 +12,8 @@ import random
 import rclpy
 from rclpy.node import Node
 from gazebo_msgs.srv import SpawnEntity
-from geometry_msgs.msg import TransformStamped
 from std_msgs.msg import String
 from geometry_msgs.msg import PoseArray, Pose
-from tf2_ros import TransformBroadcaster
 
 
 BOX_SIZE = 0.06
@@ -33,16 +25,10 @@ MIN_BOX_DISTANCE = 0.10  # box中心最小间距（避免重叠）
 REACH_X_RANGE = (0.25, 0.55)
 REACH_Y_RANGE = (-0.30, -0.05)
 
-# 相机参数
-CAMERA_X = 0.40
-CAMERA_Y = -0.15
-CAMERA_Z = 1.5
-
-# ArUco 标记 ID 映射
-ARUCO_IDS = {'box_0': 0, 'box_1': 1, 'box_2': 2, 'box_3': 3}
+# box名称
 BLOCK_NAMES = ['box_0', 'box_1', 'box_2', 'box_3']
 
-# box颜色（与ArUco ID对应）
+# box颜色
 BOX_COLORS = [
     (0.2, 0.6, 0.8),  # 蓝色
     (0.2, 0.8, 0.4),  # 绿色
@@ -67,8 +53,8 @@ def generate_random_positions(n, x_range, y_range, min_dist):
     return positions
 
 
-def make_box_sdf(name, x, y, aruco_id, color):
-    """生成带ArUco标记的box SDF字符串"""
+def make_box_sdf(name, x, y, color):
+    """生成box SDF字符串"""
     r, g, b = color
     return f'''<?xml version="1.0"?>
 <sdf version="1.6">
@@ -94,16 +80,6 @@ def make_box_sdf(name, x, y, aruco_id, color):
           <diffuse>{r} {g} {b} 1</diffuse>
         </material>
       </visual>
-      <visual name="visual_aruco">
-        <pose>0 0 {BOX_HALF + 0.0005} 0 0 0</pose>
-        <geometry><box><size>0.05 0.05 0.001</size></box></geometry>
-        <material>
-          <script>
-            <uri>file://media/materials/scripts/aruco.material</uri>
-            <name>aruco_marker_{aruco_id}</name>
-          </script>
-        </material>
-      </visual>
     </link>
   </model>
 </sdf>'''
@@ -127,9 +103,6 @@ class SpawnBoxesNode(Node):
         self.get_logger().info('Waiting for SpawnEntity service...')
         self._spawn_client.wait_for_service()
         self.get_logger().info('SpawnEntity service available')
-
-        # 静态TF广播器
-        self._tf_broadcaster = TransformBroadcaster(self)
 
         # 发布spawn结果
         self._result_pub = self.create_publisher(String, '/palletizing/spawn_result', 1)
@@ -161,9 +134,8 @@ class SpawnBoxesNode(Node):
         # 逐个spawn box
         for i, (x, y) in enumerate(positions):
             name = BLOCK_NAMES[i]
-            aruco_id = ARUCO_IDS[name]
             color = BOX_COLORS[i]
-            sdf = make_box_sdf(name, x, y, aruco_id, color)
+            sdf = make_box_sdf(name, x, y, color)
 
             request = SpawnEntity.Request()
             request.name = name
@@ -173,8 +145,7 @@ class SpawnBoxesNode(Node):
             request.reference_frame = 'world'
 
             self.get_logger().info(
-                f'Spawning {name} at ({x:.3f}, {y:.3f}, {BOX_HALF:.3f}), '
-                f'ArUco ID={aruco_id}')
+                f'Spawning {name} at ({x:.3f}, {y:.3f}, {BOX_HALF:.3f})')
 
             future = self._spawn_client.call_async(request)
             future.add_done_callback(
@@ -214,8 +185,8 @@ class SpawnBoxesNode(Node):
         result_msg.data = f'spawned_{self._num_boxes}_boxes: {positions_str}'
         self._result_pub.publish(result_msg)
 
-        # 发布spawn位置到 /palletizing/detected_blocks（PoseArray格式）
-        # 与 vision_node 使用相同话题，palletizing_task_node 可直接订阅
+        # 发布spawn位置到 /palletizing/spawn_positions（PoseArray格式）
+        # 供 vision_node 对比视觉检测精度
         pose_msg = PoseArray()
         pose_msg.header.frame_id = ','.join(
             sorted(self._spawn_positions.keys()))
@@ -231,40 +202,16 @@ class SpawnBoxesNode(Node):
             pose_msg.poses.append(pose)
 
         self._pose_pub = self.create_publisher(
-            PoseArray, '/palletizing/detected_blocks', 1)
+            PoseArray, '/palletizing/spawn_positions', 1)
         # 延迟发布，确保订阅者已就绪
         self._pose_publish_timer = self.create_timer(
             0.5, self._publish_spawn_poses)
         self._pose_msg = pose_msg
 
-        # 开始定时发布静态TF
-        self._tf_timer = self.create_timer(1.0, self._publish_tf)
-        self._publish_tf()  # 立即发布一次
-
     def _publish_spawn_poses(self):
         """持续发布spawn位置，确保订阅者收到"""
         self._pose_msg.header.stamp = self.get_clock().now().to_msg()
         self._pose_pub.publish(self._pose_msg)
-
-    def _publish_tf(self):
-        """发布 world → camera_link 静态TF
-
-        相机 pose: (0.40, -0.15, 1.5, roll=0, pitch=π, yaw=0)
-        pitch=π 对应绕 y 轴旋转 180°，四元数 = (0, 1, 0, 0)
-        """
-        t = TransformStamped()
-        t.header.frame_id = 'world'
-        t.child_frame_id = 'camera_link'
-        t.header.stamp = self.get_clock().now().to_msg()
-        t.transform.translation.x = CAMERA_X
-        t.transform.translation.y = CAMERA_Y
-        t.transform.translation.z = CAMERA_Z
-        # pitch=π: 绕y轴旋转180°，四元数=(0, 1, 0, 0)
-        t.transform.rotation.x = 0.0
-        t.transform.rotation.y = 1.0
-        t.transform.rotation.z = 0.0
-        t.transform.rotation.w = 0.0
-        self._tf_broadcaster.sendTransform(t)
 
 
 def main(args=None):

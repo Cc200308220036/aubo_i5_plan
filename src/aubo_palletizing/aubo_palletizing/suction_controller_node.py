@@ -91,12 +91,19 @@ class SuctionController(Node):
         self.get_logger().info(
             'Suction controller initialized (IFRA LinkAttacher mode), '
             'waiting for link attacher services...')
-        self.attach_client.wait_for_service(timeout_sec=10.0)
-        self.detach_client.wait_for_service(timeout_sec=10.0)
-        self.get_logger().info(
-            f'IFRA LinkAttacher services ready! '
-            f'robot={self.robot_model_name}/{self.robot_link_name}, '
-            f'box_link={self.box_link_name}')
+        attach_ready = self.attach_client.wait_for_service(timeout_sec=10.0)
+        detach_ready = self.detach_client.wait_for_service(timeout_sec=10.0)
+        if attach_ready and detach_ready:
+            self.get_logger().info(
+                f'IFRA LinkAttacher services ready! '
+                f'robot={self.robot_model_name}/{self.robot_link_name}, '
+                f'box_link={self.box_link_name}')
+        else:
+            self.get_logger().error(
+                f'IFRA LinkAttacher services NOT available! '
+                f'ATTACHLINK={attach_ready}, DETACHLINK={detach_ready}. '
+                f'Suction attach/detach will NOT work! '
+                f'Check if gazebo_link_attacher plugin is loaded in world file.')
 
     def _model_states_callback(self, msg):
         """订阅 /model_states 话题，缓存 box 位置"""
