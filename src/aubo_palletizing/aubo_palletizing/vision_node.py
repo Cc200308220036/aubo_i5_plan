@@ -571,25 +571,61 @@ class AuboRgbdVisionNode(Node):
         # 3. marked image
         if rgb_img is not None:
             marked = rgb_img.copy()
-            for i, box in enumerate(boxes):
-                if i >= len(BLOCK_NAMES):
-                    break
-                cx_pix = int(box['cx_pix'])
-                cy_pix = int(box['cy_pix'])
-                h_rgb, w_rgb = marked.shape[:2]
-                rx = w_rgb / x_bins
-                ry = h_rgb / y_bins
-                rgb_cx = int(cx_pix * rx)
-                rgb_cy = int(cy_pix * ry)
-                half_w = int(15 * rx)
-                half_h = int(15 * ry)
-                cv2.rectangle(marked,
-                              (rgb_cx - half_w, rgb_cy - half_h),
-                              (rgb_cx + half_w, rgb_cy + half_h),
-                              (0, 255, 0), 2)
-                cv2.putText(marked, BLOCK_NAMES[i],
-                            (rgb_cx - half_w, rgb_cy - half_h - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+
+            # 使用贪心最近邻匹配（与发布路径一致）
+            matched = self._match_boxes_to_names(boxes)
+
+            # 获取 world → optical_frame 变换（用于投影到 RGB 像素）
+            tf_proj = None
+            try:
+                tf_proj = self._tf_buffer.lookup_transform(
+                    'pick_rgbd_camera_optical_frame', 'world',
+                    rclpy.time.Time(),
+                    timeout=rclpy.duration.Duration(seconds=0.05))
+            except TransformException:
+                pass
+
+            if tf_proj is not None and self._camera_matrix is not None:
+                t_p = tf_proj.transform.translation
+                q_p = tf_proj.transform.rotation
+                R_p = self._quat_to_rot(q_p.w, q_p.x, q_p.y, q_p.z)
+                T_world_to_optical = np.eye(4)
+                T_world_to_optical[:3, :3] = R_p
+                T_world_to_optical[:3, 3] = [t_p.x, t_p.y, t_p.z]
+
+                fx = self._camera_matrix[0, 0]
+                fy = self._camera_matrix[1, 1]
+                cx_cam = self._camera_matrix[0, 2]
+                cy_cam = self._camera_matrix[1, 2]
+
+                for name in BLOCK_NAMES:
+                    if name not in matched:
+                        continue
+                    box = matched[name]
+
+                    # world 坐标 → 相机光学坐标
+                    pt_world = np.array(
+                        [box['x'], box['y'], BOX_HALF, 1.0])
+                    pt_opt = T_world_to_optical @ pt_world
+                    x_opt, y_opt, z_opt = pt_opt[0], pt_opt[1], pt_opt[2]
+
+                    if z_opt <= 0:
+                        continue  # 在相机后方，跳过
+
+                    # 光学坐标 → RGB 像素坐标
+                    u = int(fx * x_opt / z_opt + cx_cam)
+                    v = int(fy * y_opt / z_opt + cy_cam)
+
+                    # 绘制标注框和名称
+                    half = 30
+                    cv2.rectangle(marked,
+                                  (u - half, v - half),
+                                  (u + half, v + half),
+                                  (0, 255, 0), 2)
+                    cv2.putText(marked, name,
+                                (u - half, v - half - 5),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                                (0, 255, 0), 1)
 
             try:
                 self._marked_pub.publish(

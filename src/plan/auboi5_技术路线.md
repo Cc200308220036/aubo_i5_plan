@@ -11,9 +11,9 @@
 | 阶段 | 名称 | 视觉方案 | 抓取坐标来源 | 状态 |
 |------|------|---------|------------|------|
 | **阶段一** | 2×2 伪视觉码垛 | spawn_boxes_node 发布预定义坐标 | `/palletizing/detected_blocks`（spawn 精确坐标） | ✅ 已完成 |
-| **阶段二** | 2×2 纯视觉码垛 | pick_rgbd_camera + AuboRgbdVisionNode | `/palletizing/detected_blocks`（RGB-D 深度几何定位） | 🔧 调试中 |
+| **阶段二** | 2×2 纯视觉码垛 | pick_rgbd_camera + AuboRgbdVisionNode | `/palletizing/detected_blocks`（RGB-D 深度几何定位） | ✅ 已完成 |
 
-**当前状态**：阶段二 RGB-D 视觉定位已通过独立测试（`test_vision.py`），检测精度 avg_err ≈ 2~3mm。纯视觉码垛全流程正在调试中，主要问题为吸盘 attach 服务调用超时和 Gazebo SetEntityState 服务名匹配。
+**当前状态**：阶段二纯视觉码垛全流程已测试通过。RGB-D 视觉定位精度 avg_err ≈ 2~3mm，吸盘 attach/detach 服务调用正常，4 个物料块可完整完成 Pick→Place 码垛任务。详见 [RGB-D_技术路线.md](RGB-D_技术路线.md)。
 
 ---
 
@@ -171,6 +171,12 @@ ros2 run aubo_palletizing vision_node
 cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
 ros2 run aubo_palletizing palletizing_task_node --ros-args \
   -p use_vision:=True -p vision_timeout:=10.0
+```
+
+### 快速清除终端任务
+
+```bash
+pkill -9 -f gzserver; pkill -9 -f gzclient; pkill -9 -f ros2; sleep 2
 ```
 
 ### 视觉独立测试
@@ -1087,10 +1093,10 @@ joint_trajectory_controller:
 
 ## 十九、下一阶段规划
 
-### 当前阶段（阶段二）待解决问题
+### 已完成阶段
 
-1. **纯视觉码垛全流程验证**：视觉定位精度已通过（avg_err ≈ 2~3mm），吸盘控制器单独启动时已能正常完成码垛全流程，需验证视觉模式下的完整流程
-2. **Gazebo SetEntityState 服务名匹配**：`/set_entity_state` 和 `/gazebo/set_entity_state` 两种服务名需自适应（已实现自动切换）
+- ✅ **阶段一**：2×2 伪视觉码垛（spawn 精确坐标）
+- ✅ **阶段二**：2×2 纯视觉码垛（RGB-D 深度几何定位，avg_err ≈ 2~3mm，全流程通过）
 
 ### 未来阶段规划
 

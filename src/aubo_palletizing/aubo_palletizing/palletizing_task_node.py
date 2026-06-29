@@ -80,7 +80,6 @@ NO_OMPL_FALLBACK_STATES = {
 # TCP到位检查容差
 TCP_CHECK_TOLERANCE = 0.006  # 6mm（94% Cartesian路径偏差约5mm，需留余量）
 
-
 class PalletizingTask(Node):
     """码垛任务状态机 - 11步流程"""
 
@@ -1457,16 +1456,23 @@ class PalletizingTask(Node):
             self.get_logger().warn(
                 f'Cartesian execution failed (error={error_code})')
 
-            # LIFT 执行失败时直接 OMPL fallback，不重复 Cartesian
-            # error=-4 通常是控制器状态不同步，重复 Cartesian 也会失败
-            if self.current_state == self.LIFT:
-                self.get_logger().info(
-                    'LIFT execution failed, trying OMPL fallback')
-                self._executing = False
-                self._fallback_to_ompl()
+            # # LIFT 执行失败时直接 OMPL fallback，不重复 Cartesian
+            # # error=-4 通常是控制器状态不同步，重复 Cartesian 也会失败
+            # if self.current_state == self.LIFT:
+            #     self.get_logger().info(
+            #         'LIFT execution failed, trying OMPL fallback')
+            #     self._executing = False
+            #     self._fallback_to_ompl()
+            #     return
+            # 抓取后禁止 OMPL fallback，避免规划到图二那种大幅换解构型
+            if self.current_state in NO_OMPL_FALLBACK_STATES:
+                self.get_logger().error(
+                    f'{self.current_state} execution failed, '
+                    f'OMPL fallback is forbidden while attached/contact.'
+                )
+                self._on_failure()
                 return
-
-            self._on_failure()
+            # self._on_failure()
 
     def _execute_feedback_callback(self, feedback_msg):
         pass
