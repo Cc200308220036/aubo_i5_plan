@@ -143,6 +143,9 @@ palletizing_task_node (use_vision:=true)
 ```bash
 cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
 ros2 launch aubo_palletizing vision_palletizing.launch.py
+
+cd ~/aubo_ros2_ws && source /opt/ros/humble/setup.bash && source install/setup.bash && \
+ros2 launch aubo_palletizing vision_palletizing.launch.py     multi_sku:=true num_boxes:=6 vlm_use:=true vlm_model:=glm-4.6v     2>&1 | tee /tmp/palletizing.log
 ```
 
 该 launch 文件自动按顺序启动：Gazebo → MoveIt2 → spawn_boxes → suction_controller → 静态TF → aubo_rgbd_vision → palletizing_task(use_vision:=true)
@@ -1106,3 +1109,229 @@ joint_trajectory_controller:
 2. **遮挡处理**：深度图遮挡检测 + 拓扑排序抓取顺序
 3. **RL 精密放置**：SAC 算法微调末端，实现紧密贴合
 4. **系统集成**：VLM 规划 → MoveIt2 粗定位 → RL 精放置
+
+---
+
+## 二十、VLM 码垛策略优化进展（多物料块单层码垛）
+
+### 20.1 背景
+
+将 6 个不同尺寸的物料块（含 8cm、10cm、12cm 长条料及 4cm 小块）码放到 28cm×30cm 的码放区域。测试中发现初版策略存在三个核心问题：
+
+1. **物料块之间缝隙过大**：下边界行只放两块就跳到中间，free interval 未填满。
+2. **小物料块孤岛放置**：8cm 小块被修正到区域中央 (0.472, 0.162)，周围大片空隙。
+3. **修正死循环**：几何监督修正逻辑在两个位置间来回跳 20 次仍未收敛。
+
+### 20.2 边界填充优先策略（已实现）
+
+在 `vlm_client.py` 中实现 `_compute_fill_state` 方法，为 VLM 提供明确的阶段状态和 free interval：
+
+**三阶段决策**：
+- **阶段A（下边界行）**：沿 +x 方向紧贴排列，铺满 `[x_min, x_max]` 下边一整行
+- **阶段B（左边界列）**：沿 +y 方向紧贴排列，铺满左边一整列
+- **阶段C（中间剩余）**：紧贴已放物料向内填充
+
+**Free interval 计算**：
+- 下边界行：`[x_min, x_max]` 减去所有贴 `y_min` 物料的 x 占据区间
+- 左边界列：`[bottom_row_top, y_max]` 减去所有贴 `x_min` 物料的 y 占据区间
+
+### 20.3 本次优化（针对实测问题）
+
+#### 20.3.1 修正死循环修复（周期性振荡检测）
+
+**问题**：`vlm_planner_node.py` 的 `_corrective_supervise` 原仅检测"x,y 同时不变"，但实测中 x 在 0.408 和 0.462 之间来回跳（避开 box_1 推到一边，避开 box_2 又推回另一边），检测不到死循环，迭代满 20 次才放弃。
+
+**修复**：改为记录历史位置序列，检测 A,B,A,B 周期性振荡模式：
+
+```python
+history = []
+for iteration in range(max_iterations):
+    # ... 修正逻辑 ...
+    cur_pos = (round(x, 4), round(y, 4))
+    history.append(cur_pos)
+    if len(history) >= 4:
+        # 检查最近 4 个位置是否形成周期（A,B,A,B 模式）
+        if (history[-1] == history[-3] and
+                history[-2] == history[-4]):
+            return None  # 立即放弃，走 fallback
+```
+
+#### 20.3.2 Free interval 可行性过滤
+
+**问题**：box_2(0.12×0.06) + box_1(0.12×0.06) 放下后，下边界行 free = `[0.430,0.440]`(1cm) + `[0.540,0.590]`(5cm)，但剩余物料最小是 0.06×0.06 放不下，系统仍判阶段A，导致 VLM 困惑反复输出 x=0.435。
+
+**修复**：`_compute_fill_state` 增加 `remaining_boxes` 参数，过滤掉长度 < 剩余物料最小边长的窄 interval：
+
+```python
+def filter_feasible(intervals):
+    if not intervals or not remaining_boxes:
+        return intervals
+    min_dim = min(min(r['length'], r['width']) for r in remaining_boxes)
+    return [[a, b] for a, b in intervals if (b - a) >= min_dim - 1e-6]
+```
+
+过滤后若 bottom_free 为空则自动进入阶段B，避免 VLM 在无法填充的阶段反复尝试。
+
+#### 20.3.3 禁止孤岛放置约束
+
+**问题**：8cm 小块被修正到区域中央 (0.472, 0.162)，四周都是空隙，导致中心不实心，多层码垛时上层无支撑。
+
+**修复**：prompt 增加第 4 条规则：
+
+```
+4. 【禁止孤岛放置】重要：物料不得在空旷区域孤立放置（周围无已放物料或边界相邻）。
+   - 放置位置必须至少有一边紧贴已放物料或区域边界，否则会形成中心空隙，
+     影响多层码垛稳定性。
+   - 特别禁止：小物料块放在区域中间、四周都是空隙的情况。
+   - 正确做法：沿已放物料的边缘紧贴排列，让物料互相靠拢，保证中心区域是实心填充。
+```
+
+### 20.4 关键文件变更
+
+| 文件 | 变更内容 |
+|------|---------|
+| `vlm_planner_node.py` | `_corrective_supervise`：振荡检测改为历史位置序列周期判定 |
+| `vlm_client.py` | `_compute_fill_state`：新增 `remaining_boxes` 参数 + `filter_feasible` 过滤窄 interval |
+| `vlm_client.py` | `_build_single_step_prompt`：新增"禁止孤岛放置"规则，强化中心实心约束 |
+
+### 20.5 后续展望
+
+当前优化解决了单层码垛的缝隙和孤岛问题。下一阶段将进入**多层码垛**，需要额外考虑：
+
+1. **层间支撑**：上层物料必须跨接在下层两块物料之上，不得悬空
+2. **层间高度对齐**：同层物料顶面高度需一致（z 方向对齐）
+3. **重心稳定**：上层物料重心投影需在下层支撑面内
+4. **层间旋转交错**：上下层物料方向交错排列以提高稳定性（类似砌砖墙）
+
+---
+
+## 二十一、贴边优先策略与全局紧凑性优化（第二轮优化）
+
+### 21.1 实测问题复盘
+
+在 20 节优化后再次测试，结果仍出现大间隙：
+
+| 步骤 | pick_id | VLM输出 | 修正后 | 问题 |
+|------|---------|---------|--------|------|
+| 1 | box_2 | (0.37,0.09) | (0.37,0.09) | 正常 |
+| 2 | box_1 | (0.43,0.09) | (0.482,0.09) | 修正推 52mm |
+| 3 | box_3 | (0.35,0.2) | (0.35,0.2) | 正常 |
+| 4 | box_5 | (0.35,0.28) | (0.432,0.28) | **修正推 82mm，远离左边界** |
+| 5 | box_4 | (0.35,0.3) | (0.524,0.3) | **修正推 174mm，飞到右侧** |
+| 6 | box_0 | (0.34,0.3) | (0.34,0.3) | 正常 |
+
+最终垛堆中心出现大片空隙（box_4 和 box_5 之间空 52mm），中心不实心。
+
+### 21.2 根本原因
+
+1. **free interval 过滤过严**：box_2+box_1 后 free=[0.43,0.432](2mm)+[0.532,0.59](58mm)，剩余最小物料 60mm，58mm < 60mm 被过滤，系统误判进入阶段B，下边界行右侧空 58mm。
+2. **修正逻辑只"推开"不"贴边"**：box_5 想贴左边界 (0.35,0.28) 与 box_3 重叠，修正推到 0.432（推 82mm），但实际只需推到 0.39（贴 box_3 右边，推 40mm）即可。
+3. **VLM 坐标计算有误差**：box_5 想贴 box_3 上边（y=0.24）放，正确 y=0.30，但 VLM 给 0.28，差 20mm 导致重叠。
+4. **fallback 网格扫描无贴边意识**：从左下角顺序扫描，可能扫到任意空位而非贴边位置。
+5. **缺少全局紧凑性反馈**：VLM 不知道当前布局是否稀疏。
+
+### 21.3 五项优化措施
+
+#### 21.3.1 free interval 过滤增加 2mm 紧贴容差
+
+**文件**：`vlm_client.py` `_compute_fill_state.filter_feasible`
+
+```python
+TOLERANCE = 0.002  # 2mm 紧贴容差
+return [[a, b] for a, b in intervals
+        if (b - a) >= min_dim - TOLERANCE]
+```
+
+58mm interval 能保留 60mm 物料候选，系统会继续填下边界行而非跳到阶段B。
+
+#### 21.3.2 修正逻辑增加贴边吸附（核心修复）
+
+**文件**：`vlm_planner_node.py` 新增 `_snap_to_nearest_edge` 方法
+
+在迭代推开循环后、最终校验前，调用贴边吸附：
+
+```python
+# ===== 2.5 贴边吸附：推开后寻找最近的可贴边位置 =====
+snap_pos = self._snap_to_nearest_edge(
+    x, y, eff_L, eff_W, placed,
+    x_min, x_max, y_min, y_max, safe_gap)
+if snap_pos is not None:
+    sx, sy, snap_desc = snap_pos
+    if abs(sx - x) > 1e-6 or abs(sy - y) > 1e-6:
+        x, y = sx, sy
+```
+
+**候选位置生成**：
+- 贴每个已放物料的四条边（左/右/上/下）
+- 贴区域四条边界
+
+**选择原则**：
+1. 候选位置必须合法（不越界 + 不重叠）
+2. 距离当前 (x,y) 最近（最小位移）
+3. 距离相同时优先贴已放物料（优于贴区域边界）
+
+**效果**：box_5 修正后从 (0.432,0.28) 吸附到 (0.39,0.28) 贴 box_3 右边，间隙从 42mm 降到 0。
+
+#### 21.3.3 fallback 改为贴边优先扫描
+
+**文件**：`vlm_planner_node.py` `_single_step_fallback` 重写
+
+三级候选策略：
+1. **候选1**：贴每个已放物料四条边（按贴边数降序排序）
+2. **候选2**：贴区域四条边界（左/右/下/上边界的关键点）
+3. **候选3**：网格扫描兜底（贴边候选全部失败时）
+
+新增 `count_adjacent` 函数统计候选位置贴住几个已放物料或边界，贴边数越多越优先。
+
+#### 21.3.4 VLM prompt 增加精确坐标计算公式
+
+**文件**：`vlm_client.py` `_build_single_step_prompt`
+
+在规则3"接触意图"后增加精确公式：
+
+```
+【精确坐标计算公式】（务必按公式计算，不要凭感觉估坐标）：
+- 贴区域下边界: y = y_min + eff_W/2
+- 贴区域左边界: x = x_min + eff_L/2
+- 贴前块右边（本块左边贴前块右边 x_right）: x = x_right + eff_L/2
+- 贴前块上边（本块下边贴前块上边 y_top）: y = y_top + eff_W/2
+...
+```
+
+避免 VLM 估坐标导致 20mm 误差。
+
+#### 21.3.5 增加全局紧凑性指标
+
+**文件**：`vlm_client.py` `_compute_fill_state`
+
+新增紧凑度计算：
+
+```python
+compactness = 已放物料总面积 / 已放物料最小包围盒面积
+# 1.0 = 完全实心，<0.7 = 稀疏
+```
+
+当紧凑度 < 0.7 且已放 ≥2 块时，在 prompt 中插入警告：
+
+```
+⚠ 当前布局稀疏（紧凑度=0.45），已放物料包围盒内有大量空隙，
+本步必须贴已放物料填充空隙，禁止在空旷处孤立放置。
+```
+
+### 21.4 关键文件变更
+
+| 文件 | 变更内容 |
+|------|---------|
+| `vlm_client.py` | `filter_feasible` 增加 2mm 紧贴容差 |
+| `vlm_planner_node.py` | 新增 `_snap_to_nearest_edge` 方法，修正后贴边吸附 |
+| `vlm_planner_node.py` | `_single_step_fallback` 重写为贴边优先扫描 + 网格兜底 |
+| `vlm_client.py` | prompt 增加精确坐标计算公式 |
+| `vlm_client.py` | `_compute_fill_state` 增加紧凑度计算 + 稀疏警告 |
+
+### 21.5 预期效果
+
+- box_5 修正后吸附到贴 box_3 右边，而非飞到 0.432
+- box_4 修正后吸附到贴 box_5 右边，而非飞到 0.524
+- 下边界行 58mm 空隙能被继续填充（容差过滤）
+- VLM 按公式计算坐标，减少 20mm 误差
+- 紧凑度 < 0.7 时 VLM 收到稀疏警告，主动贴边填充

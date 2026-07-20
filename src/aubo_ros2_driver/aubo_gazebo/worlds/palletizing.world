@@ -12,10 +12,47 @@
       <uri>model://sun</uri>
     </include>
 
-    <!-- Ground Plane -->
-    <include>
-      <uri>model://ground_plane</uri>
-    </include>
+    <!-- High-friction ground.  The default model://ground_plane friction can
+         cap the effective ODE pair friction and make narrow SKU boxes slide. -->
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <plane><normal>0 0 1</normal><size>100 100</size></plane>
+          </geometry>
+          <surface>
+            <friction>
+              <ode>
+                <mu>2.5</mu><mu2>2.5</mu2>
+                <slip1>0.0</slip1><slip2>0.0</slip2>
+              </ode>
+            </friction>
+            <bounce>
+              <restitution_coefficient>0.0</restitution_coefficient>
+              <threshold>100000.0</threshold>
+            </bounce>
+            <contact>
+              <ode>
+                <kp>1000000.0</kp><kd>100.0</kd>
+                <max_vel>0.01</max_vel><min_depth>0.0005</min_depth>
+              </ode>
+            </contact>
+          </surface>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <plane><normal>0 0 1</normal><size>100 100</size></plane>
+          </geometry>
+          <material>
+            <script>
+              <uri>file://media/materials/scripts/gazebo.material</uri>
+              <name>Gazebo/Grey</name>
+            </script>
+          </material>
+        </visual>
+      </link>
+    </model>
 
     <!-- Gazebo ROS State plugin for SetEntityState/GetEntityState services -->
     <plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so">
@@ -101,66 +138,102 @@
       </link>
     </model>
 
-    <!-- ===== Place区域：2x2码放标记 ===== -->
-    <model name="place_marker_1">
+    <!-- ===== Place区域：码放区域大框（PLACE_AREA 边界标识）=====
+         PLACE_AREA: center=(0.45, 0.21), size=(0.28, 0.30)
+         四角: (0.31, 0.06) (0.59, 0.06) (0.59, 0.36) (0.31, 0.36)
+         用 4 条红色细线画边框 + 中心十字标记
+    -->
+    <!-- 底边 (y=0.06, x: 0.31→0.59) -->
+    <model name="place_area_border_bottom">
       <static>true</static>
-      <pose>0.35 0.15 0.001 0 0 0</pose>
+      <pose>0.45 0.06 0.001 0 0 0</pose>
       <link name="link">
         <visual name="visual">
           <geometry>
-            <box><size>0.07 0.07 0.001</size></box>
+            <box><size>0.28 0.005 0.001</size></box>
           </geometry>
           <material>
-            <ambient>0.8 0.2 0.2 0.6</ambient>
-            <diffuse>0.8 0.2 0.2 0.6</diffuse>
+            <ambient>0.9 0.1 0.1 1</ambient>
+            <diffuse>0.9 0.1 0.1 1</diffuse>
           </material>
         </visual>
       </link>
     </model>
-
-    <model name="place_marker_2">
+    <!-- 顶边 (y=0.36, x: 0.31→0.59) -->
+    <model name="place_area_border_top">
       <static>true</static>
-      <pose>0.35 0.21 0.001 0 0 0</pose>
+      <pose>0.45 0.36 0.001 0 0 0</pose>
       <link name="link">
         <visual name="visual">
           <geometry>
-            <box><size>0.07 0.07 0.001</size></box>
+            <box><size>0.28 0.005 0.001</size></box>
           </geometry>
           <material>
-            <ambient>0.2 0.8 0.2 0.6</ambient>
-            <diffuse>0.2 0.8 0.2 0.6</diffuse>
+            <ambient>0.9 0.1 0.1 1</ambient>
+            <diffuse>0.9 0.1 0.1 1</diffuse>
           </material>
         </visual>
       </link>
     </model>
-
-    <model name="place_marker_3">
+    <!-- 左边 (x=0.31, y: 0.06→0.36) -->
+    <model name="place_area_border_left">
       <static>true</static>
-      <pose>0.41 0.15 0.001 0 0 0</pose>
+      <pose>0.31 0.21 0.001 0 0 0</pose>
       <link name="link">
         <visual name="visual">
           <geometry>
-            <box><size>0.07 0.07 0.001</size></box>
+            <box><size>0.005 0.30 0.001</size></box>
           </geometry>
           <material>
-            <ambient>0.2 0.2 0.8 0.6</ambient>
-            <diffuse>0.2 0.2 0.8 0.6</diffuse>
+            <ambient>0.9 0.1 0.1 1</ambient>
+            <diffuse>0.9 0.1 0.1 1</diffuse>
           </material>
         </visual>
       </link>
     </model>
-
-    <model name="place_marker_4">
+    <!-- 右边 (x=0.59, y: 0.06→0.36) -->
+    <model name="place_area_border_right">
       <static>true</static>
-      <pose>0.41 0.21 0.001 0 0 0</pose>
+      <pose>0.59 0.21 0.001 0 0 0</pose>
       <link name="link">
         <visual name="visual">
           <geometry>
-            <box><size>0.07 0.07 0.001</size></box>
+            <box><size>0.005 0.30 0.001</size></box>
           </geometry>
           <material>
-            <ambient>0.8 0.8 0.2 0.6</ambient>
-            <diffuse>0.8 0.8 0.2 0.6</diffuse>
+            <ambient>0.9 0.1 0.1 1</ambient>
+            <diffuse>0.9 0.1 0.1 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <!-- 中心十字标记 (0.45, 0.21) -->
+    <model name="place_area_center_h">
+      <static>true</static>
+      <pose>0.45 0.21 0.001 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <box><size>0.04 0.003 0.001</size></box>
+          </geometry>
+          <material>
+            <ambient>0.9 0.1 0.1 1</ambient>
+            <diffuse>0.9 0.1 0.1 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="place_area_center_v">
+      <static>true</static>
+      <pose>0.45 0.21 0.001 0 0 0</pose>
+      <link name="link">
+        <visual name="visual">
+          <geometry>
+            <box><size>0.003 0.04 0.001</size></box>
+          </geometry>
+          <material>
+            <ambient>0.9 0.1 0.1 1</ambient>
+            <diffuse>0.9 0.1 0.1 1</diffuse>
           </material>
         </visual>
       </link>

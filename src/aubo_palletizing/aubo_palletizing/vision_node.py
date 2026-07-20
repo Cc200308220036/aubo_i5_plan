@@ -9,28 +9,45 @@ RGB-D 深度几何视觉定位节点
 5. 输出每个 box 的 x/y 坐标到 /palletizing/detected_blocks
 6. 发布调试图像
 
+阶段三多 SKU 扩展（multi_sku=True）：
+  7. 对每个 box 的 heightmap mask 用 minAreaRect 估计物理尺寸
+  8. 与 SKU_CATALOG 匹配获取精确长宽
+  9. 将 heightmap mask 反投影到 RGB 空间，生成 SoM 标注图
+  10. 发布 scene_info JSON（供 VLM 规划消费）
+
 不使用颜色分割，仅基于 depth / heightmap / geometry。
 """
+import json
 import numpy as np
 import math
 import cv2
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.qos import (
+    QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy,
+)
 from rclpy.callback_groups import ReentrantCallbackGroup
 
 from sensor_msgs.msg import Image, CameraInfo
 from geometry_msgs.msg import PoseArray, Pose
+from std_msgs.msg import String
 from cv_bridge import CvBridge
 from tf2_ros import TransformException, Buffer, TransformListener, StaticTransformBroadcaster
 from geometry_msgs.msg import TransformStamped
 
+from aubo_palletizing.pallet_positions import (
+    BLOCK_NAMES_VLM, BOX_HEIGHT, PLACE_AREA,
+)
+from aubo_palletizing.size_estimator import estimate_and_match
+from aubo_palletizing.marked_image import draw_som_with_size_info
+
 # ===== 参数 =====
 # Pick ROI（world 坐标系，单位 m）
-# 覆盖 spawn_boxes_node 的随机生成范围 X=[0.25,0.55] Y=[-0.30,-0.05]，留余量
-ROI_X_MIN, ROI_X_MAX = 0.20, 0.60
-ROI_Y_MIN, ROI_Y_MAX = -0.35, 0.00
+# 覆盖 spawn_boxes_node 的随机生成范围 X=[0.20,0.60] Y=[-0.38,-0.02]，留余量
+# 多SKU模式下最大box 0.12×0.10m，ROI需比spawn范围多出半box宽度
+ROI_X_MIN, ROI_X_MAX = 0.10, 0.72
+ROI_Y_MIN, ROI_Y_MAX = -0.45, 0.05
 ROI_Z_MIN, ROI_Z_MAX = -0.01, 0.12
 
 # 物料块高度阈值（world z，box 中心 z=0.03m，顶面 z=0.06m）
@@ -41,17 +58,24 @@ HEIGHT_MAX = 0.080
 # Heightmap 分辨率
 HEIGHTMAP_RES = 0.002  # 2mm
 
-# 连通域面积范围（box 0.06×0.06m，分辨率 0.002m → 理论 ~30×30=900 像素）
+# 连通域面积范围（阶段二：box 0.06×0.06m → ~30×30=900 像素）
 AREA_MIN = 150
 AREA_MAX = 1800
 
+# 阶段三多 SKU 面积范围
+# 最小 sku_0 0.06×0.06 → 30×30=900；最大 sku_4 0.10×0.10 → 50×50=2500
+# 留余量：高度图边缘点不完整，实际面积偏小
+AREA_MIN_MULTI = 300
+AREA_MAX_MULTI = 4000
+
 # 预期检测 box 数量
 EXPECTED_BOXES = 4
+EXPECTED_BOXES_MULTI = 6
 
 # box 中心 z 固定值（放在地面上）
 BOX_HALF = 0.03
 
-# box 名称（与 pallet_positions.py 一致）
+# box 名称（阶段二，与 pallet_positions.py 一致）
 BLOCK_NAMES = ['box_0', 'box_1', 'box_2', 'box_3']
 
 
@@ -61,6 +85,23 @@ class AuboRgbdVisionNode(Node):
 
         # CV Bridge
         self._bridge = CvBridge()
+
+        # ===== 阶段三参数：multi_sku 模式 =====
+        self.declare_parameter('multi_sku', False)
+        self._multi_sku = self.get_parameter('multi_sku').value
+        if self._multi_sku:
+            self._expected_boxes = EXPECTED_BOXES_MULTI
+            self._block_names = BLOCK_NAMES_VLM
+            self._area_min = AREA_MIN_MULTI
+            self._area_max = AREA_MAX_MULTI
+            self.get_logger().info(
+                f'Multi-SKU mode: expect {self._expected_boxes} boxes, '
+                f'area range [{self._area_min}, {self._area_max}]')
+        else:
+            self._expected_boxes = EXPECTED_BOXES
+            self._block_names = BLOCK_NAMES
+            self._area_min = AREA_MIN
+            self._area_max = AREA_MAX
 
         # TF
         self._tf_buffer = Buffer()
@@ -127,6 +168,36 @@ class AuboRgbdVisionNode(Node):
         self._marked_pub = self.create_publisher(
             Image, '/palletizing/debug/marked_image', 1)
 
+        # ===== 阶段三新发布器 =====
+        # scene_info JSON（供 VLM 规划消费）
+        self._scene_info_pub = self.create_publisher(
+            String, '/palletizing/scene_info', 1)
+        # SoM 标注图（供 VLM 视觉输入）
+        self._som_marked_pub = self.create_publisher(
+            Image, '/palletizing/marked_image', 1)
+        # Place 区域 RGB-D 组合裁剪图（左 RGB，右深度换算的世界高度）
+        self._place_rgbd_pub = self.create_publisher(
+            Image, '/palletizing/place_rgbd_image', 1)
+        final_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1)
+        self._final_place_rgbd_pub = self.create_publisher(
+            Image, '/palletizing/final_place_rgbd_image', final_qos)
+        self._final_capture_ready_pub = self.create_publisher(
+            String, '/palletizing/final_capture_ready', 1)
+        self._final_capture_requested = False
+        self._final_capture_req_sub = self.create_subscription(
+            String, '/palletizing/final_capture_request',
+            self._final_capture_request_callback, 1)
+        self._place_capture_ready_pub = self.create_publisher(
+            String, '/palletizing/place_capture_ready', 1)
+        self._place_capture_requested = False
+        self._place_capture_req_sub = self.create_subscription(
+            String, '/palletizing/place_capture_request',
+            self._place_capture_request_callback, 1)
+
         # 诊断定时器：每 5 秒打印一次状态
         self._diag_timer = self.create_timer(5.0, self._diag_callback)
 
@@ -138,6 +209,17 @@ class AuboRgbdVisionNode(Node):
 
         self.get_logger().info(
             'AuboRgbdVisionNode started, waiting for /pick_camera data...')
+
+    def _final_capture_request_callback(self, msg):
+        self._final_capture_requested = True
+        self.get_logger().info(
+            'Final capture requested; waiting for next aligned RGB-D frame')
+
+    def _place_capture_request_callback(self, msg):
+        self._place_capture_requested = True
+        self.get_logger().info(
+            'Intermediate PLACE_AREA capture requested; waiting for next '
+            'aligned RGB-D frame')
 
     def _publish_camera_tf(self):
         """发布相机静态 TF，确保单独运行时也能获取坐标变换"""
@@ -286,6 +368,19 @@ class AuboRgbdVisionNode(Node):
         T_cam_to_world[:3, :3] = R
         T_cam_to_world[:3, 3] = [t.x, t.y, t.z]
 
+        # Place RGB-D 反馈不依赖 Pick 区检测是否成功，应在后续各种 early
+        # return 之前发布，确保机械臂遮挡或只剩少量箱体时仍能更新垛面图。
+        rgb_img = None
+        if self._latest_rgb is not None:
+            try:
+                rgb_img = self._bridge.imgmsg_to_cv2(
+                    self._latest_rgb, desired_encoding='bgr8')
+            except Exception:
+                pass
+        if self._multi_sku and rgb_img is not None:
+            self._publish_place_rgbd_crop(
+                rgb_img, depth_m, T_cam_to_world)
+
         # 5. 深度图反投影为相机坐标点云
         h, w = depth_m.shape
         u_coords, v_coords = np.meshgrid(
@@ -407,7 +502,7 @@ class AuboRgbdVisionNode(Node):
         boxes = []
         for i in range(1, num_labels):
             area = stats[i, cv2.CC_STAT_AREA]
-            if area < AREA_MIN or area > AREA_MAX:
+            if area < self._area_min or area > self._area_max:
                 continue
 
             cx_pix = centroids[i][0]
@@ -416,43 +511,73 @@ class AuboRgbdVisionNode(Node):
             x_world = ROI_X_MIN + cx_pix * HEIGHTMAP_RES
             y_world = ROI_Y_MIN + cy_pix * HEIGHTMAP_RES
 
-            boxes.append({
+            box = {
+                'id': len(boxes),
+                'label': i,
                 'x': x_world,
                 'y': y_world,
                 'area': area,
                 'cx_pix': cx_pix,
                 'cy_pix': cy_pix,
-            })
+            }
+
+            # 阶段三：提取 heightmap mask 并估计尺寸
+            if self._multi_sku:
+                hm_mask = (labels == i).astype(np.uint8)
+                box['hm_mask'] = hm_mask
+                size_info = estimate_and_match(hm_mask, HEIGHTMAP_RES)
+                # size_info 为 None 时（mask 过小）用连通域面积 fallback，
+                # 确保所有检测到的 box 都进入 scene_info
+                if size_info is None:
+                    side = max(
+                        math.sqrt(area) * HEIGHTMAP_RES, 0.05)
+                    size_info = {
+                        'estimated_length': float(side),
+                        'estimated_width': float(side),
+                        'angle': 0.0,
+                        'sku_id': None,
+                        'sku_length': None,
+                        'sku_width': None,
+                        'height': None,
+                        'match_error': float('inf'),
+                    }
+                    self.get_logger().warn(
+                        f'连通域 {i} size_info 为 None，用面积 fallback: '
+                        f'{side:.3f}m')
+                box['size_info'] = size_info
+
+            boxes.append(box)
 
         # 13. 编号：按空间位置排序（先 y 从小到大，再 x 从小到大）
         boxes.sort(key=lambda b: (round(b['y'], 2), round(b['x'], 2)))
+
+        # 重新分配 ID（排序后按顺序编号）
+        for idx, box in enumerate(boxes):
+            box['id'] = idx
 
         # 14. 发布检测结果
         self._publish_detected(boxes)
 
         # 15. 发布调试图像
-        rgb_img = None
-        if self._latest_rgb is not None:
-            try:
-                rgb_img = self._bridge.imgmsg_to_cv2(
-                    self._latest_rgb, desired_encoding='bgr8')
-            except Exception:
-                pass
         self._publish_debug_images(
             rgb_img, heightmap, binary, boxes, x_bins, y_bins)
+
+        # 16. 阶段三：发布 scene_info JSON + SoM 标注图
+        if self._multi_sku and rgb_img is not None:
+            self._publish_multi_sku_outputs(
+                rgb_img, boxes, heightmap, T_cam_to_world)
 
     def _publish_detected(self, boxes):
         """发布检测结果到 /palletizing/detected_blocks"""
         msg = PoseArray()
         msg.header.stamp = self.get_clock().now().to_msg()
 
-        # 用最近邻匹配将视觉检测位置与 BLOCK_NAMES 关联
-        # boxes 按 (y,x) 空间排序，BLOCK_NAMES 按 spawn 顺序编号，两者不一致
+        # 用最近邻匹配将视觉检测位置与 block_names 关联
         matched = self._match_boxes_to_names(boxes)
 
-        # 按 BLOCK_NAMES 顺序输出
+        # 按 block_names 顺序输出
         name_list = []
-        for name in BLOCK_NAMES:
+        for name in self._block_names:
             name_list.append(name)
             pose = Pose()
             if name in matched:
@@ -476,14 +601,14 @@ class AuboRgbdVisionNode(Node):
             if len(boxes) > 0:
                 positions = ', '.join(
                     f'{name}:({matched[name]["x"]:.3f},{matched[name]["y"]:.3f})'
-                    for name in BLOCK_NAMES if name in matched)
+                    for name in self._block_names if name in matched)
                 self.get_logger().info(
                     f'Detected {len(boxes)} blocks: {positions}')
 
                 # 与 spawn 位置对比（最近邻匹配）
                 if self._spawn_poses:
                     errors = []
-                    for name in BLOCK_NAMES:
+                    for name in self._block_names:
                         if name not in matched or name not in self._spawn_poses:
                             continue
                         b = matched[name]
@@ -499,7 +624,7 @@ class AuboRgbdVisionNode(Node):
             self._last_log_time = now
 
     def _match_boxes_to_names(self, boxes):
-        """用贪心最近邻匹配将视觉检测位置与 BLOCK_NAMES 关联
+        """用贪心最近邻匹配将视觉检测位置与 block_names 关联
 
         Args:
             boxes: 视觉检测到的位置列表 [{'x': ..., 'y': ..., 'area': ...}, ...]
@@ -518,7 +643,7 @@ class AuboRgbdVisionNode(Node):
             # 无 spawn 位置时，按空间排序后依次分配
             sorted_boxes = sorted(boxes, key=lambda b: (round(b['y'], 2), round(b['x'], 2)))
             return {name: sorted_boxes[i]
-                    for i, name in enumerate(BLOCK_NAMES)
+                    for i, name in enumerate(self._block_names)
                     if i < len(sorted_boxes)}
 
         # 贪心最近邻匹配
@@ -598,7 +723,7 @@ class AuboRgbdVisionNode(Node):
                 cx_cam = self._camera_matrix[0, 2]
                 cy_cam = self._camera_matrix[1, 2]
 
-                for name in BLOCK_NAMES:
+                for name in self._block_names:
                     if name not in matched:
                         continue
                     box = matched[name]
@@ -632,6 +757,363 @@ class AuboRgbdVisionNode(Node):
                     self._bridge.cv2_to_imgmsg(marked, encoding='bgr8'))
             except Exception:
                 pass
+
+    def _publish_place_rgbd_crop(self, rgb_img, depth_m, T_cam_to_world):
+        """裁剪 Place 区域，并发布 RGB + 深度派生世界高度组合图。"""
+        if self._camera_matrix is None:
+            return
+
+        try:
+            image_h, image_w = rgb_img.shape[:2]
+            # Gazebo 的 RGB/Depth 理论上已对齐；尺寸不一致时显式重采样。
+            if depth_m.shape[:2] != (image_h, image_w):
+                depth_aligned = cv2.resize(
+                    depth_m, (image_w, image_h),
+                    interpolation=cv2.INTER_NEAREST)
+            else:
+                depth_aligned = depth_m
+
+            T_world_to_optical = np.linalg.inv(T_cam_to_world)
+            area_cx, area_cy = PLACE_AREA['center']
+            area_w, area_h = PLACE_AREA['size']
+            x0, x1 = area_cx - area_w / 2, area_cx + area_w / 2
+            y0, y1 = area_cy - area_h / 2, area_cy + area_h / 2
+
+            # 同时投影地面与 0.30m 高平面，确保多层垛体仍在裁剪框内。
+            corners = []
+            for world_z in (0.0, 0.30):
+                corners.extend([
+                    [x0, y0, world_z, 1.0],
+                    [x1, y0, world_z, 1.0],
+                    [x1, y1, world_z, 1.0],
+                    [x0, y1, world_z, 1.0],
+                ])
+
+            fx = self._camera_matrix[0, 0]
+            fy = self._camera_matrix[1, 1]
+            cam_cx = self._camera_matrix[0, 2]
+            cam_cy = self._camera_matrix[1, 2]
+            pixels = []
+            for corner in corners:
+                optical = T_world_to_optical @ np.asarray(corner)
+                if optical[2] <= 0:
+                    continue
+                pixels.append((
+                    fx * optical[0] / optical[2] + cam_cx,
+                    fy * optical[1] / optical[2] + cam_cy,
+                ))
+            if len(pixels) < 4:
+                return
+
+            margin = 12
+            u0 = max(0, int(math.floor(min(p[0] for p in pixels))) - margin)
+            u1 = min(image_w, int(math.ceil(max(p[0] for p in pixels))) + margin)
+            v0 = max(0, int(math.floor(min(p[1] for p in pixels))) - margin)
+            v1 = min(image_h, int(math.ceil(max(p[1] for p in pixels))) + margin)
+            if u1 - u0 < 20 or v1 - v0 < 20:
+                self.get_logger().warn(
+                    'Place RGB-D crop is outside/too small in camera image',
+                    throttle_duration_sec=10.0)
+                return
+
+            rgb_crop = rgb_img[v0:v1, u0:u1].copy()
+            depth_crop = depth_aligned[v0:v1, u0:u1].astype(np.float32)
+
+            # 将 crop 内每个 depth 像素反投影，并计算 world z。
+            us, vs = np.meshgrid(
+                np.arange(u0, u1, dtype=np.float32),
+                np.arange(v0, v1, dtype=np.float32))
+            valid = np.isfinite(depth_crop) & \
+                (depth_crop > 0.1) & (depth_crop < 2.0)
+            x_cam = (us - cam_cx) * depth_crop / fx
+            y_cam = (vs - cam_cy) * depth_crop / fy
+            world_height = (
+                T_cam_to_world[2, 0] * x_cam +
+                T_cam_to_world[2, 1] * y_cam +
+                T_cam_to_world[2, 2] * depth_crop +
+                T_cam_to_world[2, 3])
+
+            # 固定 0~0.30m 色标：低处冷色，高处暖色，便于跨帧比较。
+            height_norm = np.clip(world_height / 0.30, 0.0, 1.0)
+            height_u8 = (height_norm * 255).astype(np.uint8)
+            height_color = cv2.applyColorMap(height_u8, cv2.COLORMAP_TURBO)
+            height_color[~valid] = 0
+
+            cv2.putText(
+                rgb_crop, 'PLACE RGB', (8, 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2,
+                cv2.LINE_AA)
+            cv2.putText(
+                height_color, 'DEPTH -> WORLD HEIGHT (0-0.30m)', (8, 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1,
+                cv2.LINE_AA)
+            cv2.putText(
+                height_color, 'cold=low  warm=high  black=invalid', (8, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1,
+                cv2.LINE_AA)
+
+            combined = cv2.hconcat([rgb_crop, height_color])
+            msg = self._bridge.cv2_to_imgmsg(combined, encoding='bgr8')
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = 'pick_rgbd_camera_optical_frame'
+            self._place_rgbd_pub.publish(msg)
+            # 先发布图像，再发 ready；VLM planner 因而能在 task 发起下一次
+            # 请求前缓存这张机械臂已离开码放区域的新帧。
+            if self._place_capture_requested:
+                ready = String()
+                ready.data = (
+                    f'stamp={msg.header.stamp.sec}.'
+                    f'{msg.header.stamp.nanosec:09d}, '
+                    f'size={msg.width}x{msg.height}')
+                self._place_capture_ready_pub.publish(ready)
+                self._place_capture_requested = False
+                self.get_logger().info(
+                    'Published fresh unobstructed intermediate PLACE_AREA '
+                    'RGB-D frame')
+            if self._final_capture_requested:
+                self._final_place_rgbd_pub.publish(msg)
+                ready = String()
+                ready.data = (
+                    f'stamp={msg.header.stamp.sec}.'
+                    f'{msg.header.stamp.nanosec:09d}, '
+                    f'size={msg.width}x{msg.height}')
+                self._final_capture_ready_pub.publish(ready)
+                self._final_capture_requested = False
+                self.get_logger().info(
+                    'Published clean final PLACE_AREA RGB-D frame')
+        except Exception as e:
+            self.get_logger().warn(
+                f'Place RGB-D crop publish error: {e}',
+                throttle_duration_sec=10.0)
+
+    def _publish_multi_sku_outputs(self, rgb_img, boxes, heightmap,
+                                    T_cam_to_world):
+        """阶段三：发布 scene_info JSON + SoM 标注图
+
+        Args:
+            rgb_img: BGR 图像 (H, W, 3)
+            boxes: 检测到的 box 列表（含 hm_mask 和 size_info）
+            heightmap: heightmap 高度图
+            T_cam_to_world: 4x4 camera optical → world 变换矩阵
+        """
+        # T_cam_to_world 是 optical → world，求逆得到 world → optical
+        T_world_to_optical = np.linalg.inv(T_cam_to_world)
+
+        rgb_masks = []
+        ids = []
+        size_infos = []
+        scene_boxes = []
+
+        for box in boxes:
+            hm_mask = box.get('hm_mask')
+            size_info = box.get('size_info')
+            if hm_mask is None or size_info is None:
+                continue
+
+            # 反投影 heightmap mask → RGB mask
+            rgb_mask = self._backproject_heightmap_mask_to_rgb(
+                hm_mask, heightmap, T_world_to_optical,
+                self._camera_matrix, rgb_img.shape)
+
+            rgb_masks.append(rgb_mask)
+            ids.append(box['id'])
+            size_infos.append(size_info)
+
+            # 构建 scene_info 条目
+            scene_box = {
+                'id': f'box_{box["id"]}',
+                'pick_position': [
+                    round(box['x'], 4),
+                    round(box['y'], 4),
+                    BOX_HALF,
+                ],
+            }
+            if size_info.get('sku_id'):
+                scene_box['length'] = size_info['sku_length']
+                scene_box['width'] = size_info['sku_width']
+                scene_box['height'] = size_info['height']
+                scene_box['sku_id'] = size_info['sku_id']
+            else:
+                scene_box['length'] = round(
+                    size_info['estimated_length'], 4)
+                scene_box['width'] = round(
+                    size_info['estimated_width'], 4)
+                scene_box['height'] = BOX_HEIGHT
+                scene_box['sku_id'] = None
+            scene_boxes.append(scene_box)
+
+        # 发布 SoM 标注图
+        if rgb_masks:
+            marked = draw_som_with_size_info(
+                rgb_img, rgb_masks, ids, size_infos)
+            # 在标注图上叠加码垛区域大框（红色），让用户/机械臂明确边界
+            marked = self._draw_place_area_overlay(
+                marked, T_world_to_optical)
+            try:
+                self._som_marked_pub.publish(
+                    self._bridge.cv2_to_imgmsg(marked, encoding='bgr8'))
+            except Exception as e:
+                self.get_logger().warn(
+                    f'SoM image publish error: {e}',
+                    throttle_duration_sec=10.0)
+
+        # 发布 scene_info JSON
+        scene_info = {
+            'scene_boxes': scene_boxes,
+            'place_area': {
+                'center': list(PLACE_AREA['center']),
+                'size': list(PLACE_AREA['size']),
+                'z': PLACE_AREA['z'],
+            },
+            'num_boxes': len(scene_boxes),
+        }
+        msg = String()
+        msg.data = json.dumps(scene_info, ensure_ascii=False)
+        self._scene_info_pub.publish(msg)
+
+        # 日志（节流 2s）
+        now = self.get_clock().now().nanoseconds / 1e9
+        if now - self._last_log_time > 2.0 and scene_boxes:
+            sku_summary = ', '.join(
+                f'{sb["id"]}={sb.get("sku_id") or "?"} '
+                f'({sb["length"]:.2f}x{sb["width"]:.2f})'
+                for sb in scene_boxes)
+            self.get_logger().info(
+                f'Scene info ({len(scene_boxes)} boxes): {sku_summary}')
+
+    def _draw_place_area_overlay(self, marked_img, T_world_to_optical):
+        """在 SoM 标注图上叠加码垛区域大框（红色边框 + 标签）
+
+        PLACE_AREA 定义在 pallet_positions.py：
+            center=(0.45, 0.21), size=(0.28, 0.30)
+        将区域四角 world 坐标投影到 RGB 像素，画红色矩形 + 标签。
+
+        Args:
+            marked_img: BGR 图像 (H, W, 3)
+            T_world_to_optical: 4x4 world → optical 变换矩阵
+
+        Returns:
+            叠加后的 BGR 图像
+        """
+        try:
+            cx, cy = PLACE_AREA['center']
+            aw, ah = PLACE_AREA['size']
+            z = PLACE_AREA['z']  # box 中心 z=0.03m
+
+            # 四角 world 坐标（注意 z 取码放高度）
+            corners_world = [
+                [cx - aw / 2, cy - ah / 2, z, 1.0],  # 左下
+                [cx + aw / 2, cy - ah / 2, z, 1.0],  # 右下
+                [cx + aw / 2, cy + ah / 2, z, 1.0],  # 右上
+                [cx - aw / 2, cy + ah / 2, z, 1.0],  # 左上
+            ]
+
+            # 投影到 RGB 像素
+            if self._camera_matrix is None:
+                return marked_img
+            fx = self._camera_matrix[0, 0]
+            fy = self._camera_matrix[1, 1]
+            cx_cam = self._camera_matrix[0, 2]
+            cy_cam = self._camera_matrix[1, 2]
+
+            pixels = []
+            for pt in corners_world:
+                pt_opt = T_world_to_optical @ np.array(pt)
+                x_opt, y_opt, z_opt = pt_opt[0], pt_opt[1], pt_opt[2]
+                if z_opt <= 0:
+                    return marked_img  # 相机后方，跳过
+                u = int(fx * x_opt / z_opt + cx_cam)
+                v = int(fy * y_opt / z_opt + cy_cam)
+                pixels.append((u, v))
+
+            # 画红色边框（粗线 3px）
+            red = (0, 0, 255)
+            for i in range(4):
+                cv2.line(marked_img, pixels[i], pixels[(i + 1) % 4],
+                         red, 3)
+
+            # 画区域中心十字
+            center_world = [cx, cy, z, 1.0]
+            pt_opt = T_world_to_optical @ np.array(center_world)
+            if pt_opt[2] > 0:
+                u_c = int(fx * pt_opt[0] / pt_opt[2] + cx_cam)
+                v_c = int(fy * pt_opt[1] / pt_opt[2] + cy_cam)
+                cv2.drawMarker(marked_img, (u_c, v_c), red,
+                               cv2.MARKER_CROSS, 20, 2)
+                # 标签
+                cv2.putText(marked_img,
+                            f'PLACE_AREA {aw:.2f}x{ah:.2f}m',
+                            (u_c - 80, v_c - 15),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                            red, 1, cv2.LINE_AA)
+        except Exception as e:
+            self.get_logger().warn(
+                f'draw_place_area_overlay 异常: {e}',
+                throttle_duration_sec=10.0)
+        return marked_img
+
+    def _backproject_heightmap_mask_to_rgb(self, hm_mask, heightmap,
+                                            T_world_to_optical,
+                                            camera_matrix, rgb_shape):
+        """将 heightmap 空间的 mask 反投影到 RGB 图像空间
+
+        流程: heightmap mask 轮廓 → world 坐标 → optical → RGB 像素 → 填充多边形
+
+        Args:
+            hm_mask: heightmap 空间的二值 mask (y_bins, x_bins) uint8
+            heightmap: heightmap 高度图 (y_bins, x_bins)
+            T_world_to_optical: 4x4 world → optical_frame
+            camera_matrix: 3x3 相机内参
+            rgb_shape: RGB 图像形状 (H, W, ...)
+
+        Returns:
+            rgb_mask: RGB 空间的 mask (H, W) uint8
+        """
+        H, W = rgb_shape[:2]
+        rgb_mask = np.zeros((H, W), dtype=np.uint8)
+
+        # 找到 mask 的轮廓
+        contours, _ = cv2.findContours(
+            hm_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return rgb_mask
+
+        # 取最大轮廓
+        contour = max(contours, key=cv2.contourArea)
+        if len(contour) < 3:
+            return rgb_mask
+
+        fx = camera_matrix[0, 0]
+        fy = camera_matrix[1, 1]
+        cx_cam = camera_matrix[0, 2]
+        cy_cam = camera_matrix[1, 2]
+
+        # 轮廓点: heightmap (xi, yi) → world (wx, wy, wz) → optical → RGB (u, v)
+        rgb_points = []
+        for pt in contour:
+            xi, yi = int(pt[0][0]), int(pt[0][1])
+            wx = ROI_X_MIN + xi * HEIGHTMAP_RES
+            wy = ROI_Y_MIN + yi * HEIGHTMAP_RES
+            wz = float(heightmap[yi, xi]) if heightmap[yi, xi] > 0 else BOX_HALF
+
+            pt_world = np.array([wx, wy, wz, 1.0])
+            pt_opt = T_world_to_optical @ pt_world
+
+            if pt_opt[2] <= 0:
+                continue
+
+            u = int(fx * pt_opt[0] / pt_opt[2] + cx_cam)
+            v = int(fy * pt_opt[1] / pt_opt[2] + cy_cam)
+            rgb_points.append([u, v])
+
+        if len(rgb_points) < 3:
+            return rgb_mask
+
+        # 填充多边形生成 RGB mask
+        rgb_points = np.array(rgb_points, dtype=np.int32)
+        cv2.fillPoly(rgb_mask, [rgb_points], 255)
+
+        return rgb_mask
 
     @staticmethod
     def _quat_to_rot(w, x, y, z):

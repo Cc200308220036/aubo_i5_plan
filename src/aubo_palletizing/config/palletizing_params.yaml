@@ -1,7 +1,51 @@
 palletizing:
   ros__parameters:
+    # ===== 阶段二兼容参数 =====
     num_boxes: 4
     box_size: 0.06
     layers: 1
     rows: 2
     cols: 2
+
+    # ===== 阶段三：VLM 多 SKU 码垛 =====
+    num_boxes_vlm: 6
+    box_height: 0.06
+
+    # SKU 目录（6 种变长宽，高度统一 0.06m）
+    sku_catalog:
+      sku_0: {length: 0.06, width: 0.06, height: 0.06}
+      sku_1: {length: 0.10, width: 0.06, height: 0.06}
+      sku_2: {length: 0.12, width: 0.06, height: 0.06}
+      sku_3: {length: 0.08, width: 0.08, height: 0.06}
+      sku_4: {length: 0.10, width: 0.10, height: 0.06}
+      sku_5: {length: 0.12, width: 0.08, height: 0.06}
+
+    # box → SKU 固定映射
+    box_to_sku:
+      box_0: sku_0
+      box_1: sku_1
+      box_2: sku_2
+      box_3: sku_3
+      box_4: sku_4
+      box_5: sku_5
+
+    # 码放区域（world 坐标系）
+    place_area:
+      center: [0.40, 0.20]
+      size: [0.24, 0.24]
+      z: 0.03
+
+    # Spawn 区域
+    spawn_x_range: [0.20, 0.60]
+    spawn_y_range: [-0.38, -0.02]
+    spawn_min_distance: 0.15
+
+    # 尺寸估计容差（米）
+    size_match_tolerance: 0.015
+
+    # VLM 参数（Step 4 细化，先占位）
+    vlm:
+      model_name: 'glm-4.6v-flash'
+      temperature: 0.01
+      max_tokens: 2048
+      timeout: 30.0

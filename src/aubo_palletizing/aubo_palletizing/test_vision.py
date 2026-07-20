@@ -29,8 +29,8 @@ from tf2_ros import TransformException, Buffer, TransformListener, StaticTransfo
 from geometry_msgs.msg import TransformStamped
 
 # ===== 参数（与 vision_node 一致）=====
-ROI_X_MIN, ROI_X_MAX = 0.20, 0.60
-ROI_Y_MIN, ROI_Y_MAX = -0.35, 0.00
+ROI_X_MIN, ROI_X_MAX = 0.10, 0.72
+ROI_Y_MIN, ROI_Y_MAX = -0.45, 0.05
 ROI_Z_MIN, ROI_Z_MAX = -0.01, 0.12
 
 HEIGHT_MIN = 0.015

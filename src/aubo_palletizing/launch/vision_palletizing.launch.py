@@ -24,8 +24,12 @@ from ament_index_python.packages import get_package_share_directory
 def generate_launch_description():
     # 参数
     num_boxes_arg = DeclareLaunchArgument(
-        'num_boxes', default_value='4',
+        'num_boxes', default_value='6',
         description='Number of boxes to spawn and palletize')
+
+    multi_sku_arg = DeclareLaunchArgument(
+        'multi_sku', default_value='true',
+        description='Enable multi-SKU mode (6 variable-size boxes)')
 
     robot_type_arg = DeclareLaunchArgument(
         'robot_type', default_value='aubo_i5',
@@ -34,6 +38,23 @@ def generate_launch_description():
     seed_arg = DeclareLaunchArgument(
         'seed', default_value='-1',
         description='Random seed for box positions (-1 for random)')
+
+    # VLM 相关参数（可通过命令行覆盖）
+    vlm_model_arg = DeclareLaunchArgument(
+        'vlm_model', default_value='glm-4.6v-flash',
+        description='VLM model name (glm-4.6v-flash / glm-4.6v / gpt-4o / qwen-vl-max)')
+
+    vlm_use_arg = DeclareLaunchArgument(
+        'vlm_use', default_value='true',
+        description='Enable VLM (false=fallback geometric plan only)')
+
+    vlm_api_key_arg = DeclareLaunchArgument(
+        'vlm_api_key', default_value='',
+        description='VLM API KEY (empty=use DEFAULT_API_KEY in vlm_client.py or env var)')
+
+    vlm_api_base_arg = DeclareLaunchArgument(
+        'vlm_api_base', default_value='',
+        description='VLM API base URL (empty=use default https://open.bigmodel.cn/api/paas/v4)')
 
     # 1. Gazebo (含 pick_rgbd_camera + overhead_camera，不含box)
     gazebo_launch = IncludeLaunchDescription(
@@ -70,6 +91,7 @@ def generate_launch_description():
                     {'use_sim_time': True},
                     {'num_boxes': LaunchConfiguration('num_boxes')},
                     {'seed': LaunchConfiguration('seed')},
+                    {'multi_sku': LaunchConfiguration('multi_sku')},
                 ],
             )
         ],
@@ -128,12 +150,50 @@ def generate_launch_description():
                 executable='vision_node',
                 name='aubo_rgbd_vision',
                 output='screen',
-                parameters=[{'use_sim_time': True}],
+                parameters=[
+                    {'use_sim_time': True},
+                    {'multi_sku': LaunchConfiguration('multi_sku')},
+                ],
             )
         ],
     )
 
-    # 5. palletizing_task_node (延迟35s, use_vision:=True)
+    # 4.6 vlm_planner_node (延迟35s，视觉启动后 5s)
+    # 订阅 /palletizing/marked_image + /palletizing/scene_info
+    # 发布 /palletizing/pallet_plan（含 VLM 计划或 fallback 几何计划）
+    # API KEY 优先级：launch 参数 vlm_api_key > 环境变量 > vlm_client.py DEFAULT_API_KEY
+    vlm_planner_node = TimerAction(
+        period=35.0,
+        actions=[
+            Node(
+                package='aubo_palletizing',
+                executable='vlm_planner_node',
+                name='vlm_planner',
+                output='screen',
+                parameters=[
+                    {'use_sim_time': True},
+                    {'model': LaunchConfiguration('vlm_model')},
+                    {'temperature': 0.01},
+                    {'max_tokens': 4096},
+                    {'timeout': 120},
+                    {'use_vlm': LaunchConfiguration('vlm_use')},
+                    {'plan_latch': True},
+                    {'enable_legacy_full_plan': False},
+                    {'api_key': LaunchConfiguration('vlm_api_key')},
+                    {'api_base': LaunchConfiguration('vlm_api_base')},
+                ],
+                additional_env={
+                    'OPENAI_API_KEY': os.environ.get('OPENAI_API_KEY', ''),
+                    'OPENAI_API_BASE': os.environ.get(
+                        'OPENAI_API_BASE',
+                        'https://open.bigmodel.cn/api/paas/v4'),
+                },
+            )
+        ],
+    )
+
+    # 5. palletizing_task_node (延迟45s, use_vision:=True)
+    # Step 5.8: 移除 multi_sku 的 UnlessCondition，传递 multi_sku 参数
     palletizing_node = TimerAction(
         period=45.0,
         actions=[
@@ -150,6 +210,8 @@ def generate_launch_description():
                     {'use_vision': True},
                     {'vision_timeout': 5.0},
                     {'num_boxes': LaunchConfiguration('num_boxes')},
+                    {'multi_sku': LaunchConfiguration('multi_sku')},
+                    {'vlm_plan_timeout': 60.0},
                 ],
             )
         ],
@@ -157,8 +219,13 @@ def generate_launch_description():
 
     return LaunchDescription([
         num_boxes_arg,
+        multi_sku_arg,
         robot_type_arg,
         seed_arg,
+        vlm_model_arg,
+        vlm_use_arg,
+        vlm_api_key_arg,
+        vlm_api_base_arg,
         gazebo_launch,
         moveit_launch,
         spawn_boxes_node,
@@ -166,5 +233,6 @@ def generate_launch_description():
         pick_camera_tf,
         pick_camera_optical_tf,
         vision_node,
+        vlm_planner_node,
         palletizing_node,
     ])

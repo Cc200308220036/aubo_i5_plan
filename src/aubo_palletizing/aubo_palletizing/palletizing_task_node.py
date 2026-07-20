@@ -17,6 +17,7 @@
 """
 import rclpy
 import math
+import time
 from rclpy.node import Node
 from rclpy.action import ActionClient
 from moveit_msgs.action import MoveGroup, ExecuteTrajectory
@@ -33,15 +34,18 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from sensor_msgs.msg import JointState
 from gazebo_msgs.srv import SetEntityState, GetEntityState
-from gazebo_msgs.msg import EntityState
+from gazebo_msgs.msg import EntityState, ModelStates
 from tf2_ros import TransformException, Buffer, TransformListener
 
 from aubo_palletizing.pallet_positions import (
     BLOCK_INITIAL_POSES, BLOCK_NAMES, PLACE_POSITIONS,
     HOME_JOINTS, EE_ORIENTATION_DOWN, EE_LINK,
     IK_TARGET_LINK, EE_TO_TIP_OFFSET,
-    BOX_SIZE, BOX_HALF, BOX_TOP_Z,
+    BOX_HALF,
     PRE_GRASP_Z, GRASP_Z, LIFT_Z, PRE_PLACE_Z, PLACE_Z,
+    # 阶段三 Step 5 多 SKU
+    BLOCK_NAMES_VLM,
+    PLACE_AREA, BLOCK_INITIAL_POSES_VLM, get_box_dimensions,
 )
 
 JOINT_NAMES = [
@@ -70,15 +74,33 @@ CARTESIAN_JUMP_THRESH = 2.0  # 统一 jump_threshold
 CARTESIAN_MIN_FRACTION_NORMAL = 0.90   # 普通阶段
 CARTESIAN_MIN_FRACTION_CONTACT = 0.90  # GRASP/PLACE：90%即可，末端已足够接近
 CARTESIAN_MIN_FRACTION_ATTACHED = 0.90  # 携带物体阶段（放宽，避免因微小偏差失败）
+CARTESIAN_MIN_FRACTION_CLEAR_VIEW = 0.70  # 观察位：轨迹终点已在 PLACE_AREA 外即可
 
-# 禁止OMPL fallback的状态（已吸附box后必须保持Cartesian路径）
+# 除首块 PRE_GRASP 主动使用 OMPL 外，所有 Cartesian 阶段都禁止回退
+# OMPL。特别是后续 PRE_GRASP 失败时不得先回 HOME 再规划。
 NO_OMPL_FALLBACK_STATES = {
+    'PRE_GRASP',
     'GRASP',
+    'LIFT',
+    'PRE_PLACE',
     'PLACE',
+    'RETREAT',
 }
 
 # TCP到位检查容差
 TCP_CHECK_TOLERANCE = 0.006  # 6mm（94% Cartesian路径偏差约5mm，需留余量）
+PLACEMENT_SETTLE_SEC = 0.6
+PLACEMENT_DRIFT_WARN = 0.003
+CLEAR_VIEW_X = 0.45
+# y=-0.10 已在 PLACE_AREA 下边界 y=0.06 外 160mm，无遮挡且比 -0.20
+# 更容易保持同一笛卡尔 IK 分支。
+CLEAR_VIEW_Y = -0.10
+
+# 该顺序已在 seed=42 六 SKU 严格轨迹回归中验证。VLM负责为当前指定
+# SKU 规划码放坐标，不再改变机械臂抓取顺序，避免把唯一一次 OMPL
+# 消耗在后续 Cartesian 搬运不可达的首块上。
+VALIDATED_PICK_ORDER = [
+    'box_4', 'box_5', 'box_3', 'box_1', 'box_2', 'box_0']
 
 class PalletizingTask(Node):
     """码垛任务状态机 - 11步流程"""
@@ -86,6 +108,9 @@ class PalletizingTask(Node):
     # 状态定义
     IDLE = 'IDLE'
     GO_HOME = 'GO_HOME'
+    ASK_VLM = 'ASK_VLM'  # 逐块闭环：请求 VLM 决定下一个 box
+    CLEAR_PLACE_VIEW = 'CLEAR_PLACE_VIEW'
+    WAIT_PLACE_CAPTURE = 'WAIT_PLACE_CAPTURE'
     PRE_GRASP = 'PRE_GRASP'
     GRASP = 'GRASP'
     ATTACH = 'ATTACH'
@@ -94,7 +119,10 @@ class PalletizingTask(Node):
     PLACE = 'PLACE'
     DETACH = 'DETACH'
     RETREAT = 'RETREAT'
+    RETURN_HOME = 'RETURN_HOME'
+    WAIT_FINAL_CAPTURE = 'WAIT_FINAL_CAPTURE'
     DONE = 'DONE'
+    ABORTED = 'ABORTED'
 
     def __init__(self):
         super().__init__('palletizing_task')
@@ -121,6 +149,11 @@ class PalletizingTask(Node):
         # Gazebo GetEntityState client (放置验证)
         self._gazebo_get_state_client = self.create_client(
             GetEntityState, '/get_entity_state')
+        # 非阻塞实体位姿缓存。不要在 ROS 回调内 spin_until_future_complete，
+        # 否则单线程 executor 无法处理同一节点的 service response。
+        self._gazebo_pose_cache = {}
+        self._model_states_sub = self.create_subscription(
+            ModelStates, '/model_states', self._model_states_callback, 1)
 
         # 吸盘attach/detach服务客户端
         self._suction_attach_client = self.create_client(
@@ -130,12 +163,27 @@ class PalletizingTask(Node):
 
         # 状态发布
         self.state_pub = self.create_publisher(String, '/palletizing/state', 1)
+        self._final_capture_req_pub = self.create_publisher(
+            String, '/palletizing/final_capture_request', 1)
+        self._final_capture_ready_sub = self.create_subscription(
+            String, '/palletizing/final_capture_ready',
+            self._final_capture_ready_callback, 1)
+        self._final_capture_timeout_timer = None
+        self._place_capture_req_pub = self.create_publisher(
+            String, '/palletizing/place_capture_request', 1)
+        self._place_capture_ready_sub = self.create_subscription(
+            String, '/palletizing/place_capture_ready',
+            self._place_capture_ready_callback, 1)
+        self._place_capture_timeout_timer = None
 
         # 参数（必须在视觉订阅之前声明）
         self.declare_parameter('num_boxes', 4)
         self.declare_parameter('use_vision', False)
         self.declare_parameter('vision_timeout', 10.0)
         self.declare_parameter('vision_topic', '/palletizing/detected_blocks')
+        # 阶段三 Step 5：多 SKU 模式
+        self.declare_parameter('multi_sku', False)
+        self.declare_parameter('vlm_plan_timeout', 60.0)
 
         # 视觉模式
         self._use_vision = self.get_parameter('use_vision').value
@@ -145,6 +193,43 @@ class PalletizingTask(Node):
         self._vision_snapshot = None  # 首次视觉数据快照（运动中不再更新）
         self._vision_received = False
         self._last_vision_time = None
+
+        # 阶段三 Step 5：多 SKU 模式初始化
+        self._multi_sku = bool(self.get_parameter('multi_sku').value)
+        self._vlm_plan_timeout = float(self.get_parameter('vlm_plan_timeout').value)
+        if self._multi_sku:
+            self._block_names = BLOCK_NAMES_VLM  # 6 个 box
+            max_boxes = 6
+            self.get_logger().info(
+                'Multi-SKU mode enabled: 6 variable-size boxes, '
+                'VLM plan subscription active')
+        else:
+            self._block_names = BLOCK_NAMES  # 4 个 box
+            max_boxes = 4
+        # VLM 码放计划缓存（multi_sku 模式下从 /palletizing/pallet_plan 订阅）
+        self._vlm_plan = None
+        self._vlm_plan_received = False
+        # 每个 block 的码放 yaw（id → yaw 弧度）
+        self._place_yaw_map = {}
+        if self._multi_sku:
+            self._plan_sub = self.create_subscription(
+                String, '/palletizing/pallet_plan',
+                self._plan_callback, 1)
+            # 逐块闭环规划：订阅 VLM 单步动作 + 发布单步请求
+            self._next_action_sub = self.create_subscription(
+                String, '/palletizing/next_action',
+                self._next_action_callback, 1)
+            self._next_action_req_pub = self.create_publisher(
+                String, '/palletizing/next_action_request', 1)
+            # 逐块闭环状态跟踪
+            self._placed_list = []       # 已放置 box 列表
+            self._remaining_boxes = []   # 剩余 box 列表（含尺寸）
+            self._next_pick_id = None    # VLM 返回的下一个要拿的 box id
+            self._next_place_pose = None  # VLM 返回的放置位姿 [x,y,z,...]
+            self._next_place_yaw = 0.0   # VLM 返回的 yaw
+            self._next_action_source = None
+            self._waiting_vlm = False    # 是否正在等待 VLM 响应
+            self._waiting_place_capture = False
 
         # 视觉检测结果订阅（仅视觉模式启用）
         if self._use_vision:
@@ -167,19 +252,26 @@ class PalletizingTask(Node):
         self.current_state = self.IDLE
         self.current_joint_positions = {}
         self.block_index = 0
-        self.num_boxes = min(self.get_parameter('num_boxes').value, 4)
+        self.num_boxes = min(self.get_parameter('num_boxes').value, max_boxes)
         self._retry_count = 0
         self._max_retries = 3
         self._executing = False
+        self._ompl_pregrasp_used = False
+        self._force_fallback_next = False
+        self._pregrasp_motion_complete = False
 
         # TCP到位检查：记录最近一次Cartesian目标
         self._last_tip_target = None  # (x, y, z, state)
 
         # 已放置的物料块
         self._placed_blocks = []
+        self._executed_place_map = {}
         self._removed_placed_blocks = []
         self._removed_unpicked_blocks = []
         self._pending_pose_target = None  # HOME→pose 两步规划的目标
+        # Step 6：失败物料追踪 + 重规划触发
+        self._failed_blocks = []          # 失败物料块名列表
+        self._replan_requested = False    # 是否已请求过重规划（避免重复）
 
         self.get_logger().info(
             f'Palletizing task initialized: {self.num_boxes} boxes')
@@ -245,6 +337,10 @@ class PalletizingTask(Node):
         for i, name in enumerate(msg.name):
             self.current_joint_positions[name] = msg.position[i]
 
+    def _model_states_callback(self, msg):
+        self._gazebo_pose_cache = {
+            name: pose for name, pose in zip(msg.name, msg.pose)}
+
     def _get_current_joints(self):
         return [self.current_joint_positions.get(n, 0.0) for n in JOINT_NAMES]
 
@@ -302,7 +398,7 @@ class PalletizingTask(Node):
 
         # 检查数据有效性：所有 block 的 x/y 都不能接近 0（未匹配的 block 会被设为 0,0）
         all_valid = True
-        for name in BLOCK_NAMES[:self.num_boxes]:
+        for name in self._block_names[:self.num_boxes]:
             if name not in detected:
                 all_valid = False
                 break
@@ -337,7 +433,10 @@ class PalletizingTask(Node):
             self._start_palletizing()
 
     def _check_vision(self):
-        """定时检查视觉检测结果，30秒超时 fallback"""
+        """定时检查视觉检测结果，30秒超时 fallback
+
+        Step 5：multi_sku 模式下，视觉到达后还需等待 VLM plan
+        """
         if hasattr(self, '_vision_wait_count'):
             self._vision_wait_count += 1
         else:
@@ -350,6 +449,7 @@ class PalletizingTask(Node):
                 self._vision_wait_timer = None
             self.get_logger().info(
                 f'Vision detection received after {self._vision_wait_count}s')
+            # 逐块闭环模式：不再等一次性 VLM plan，直接启动（GO_HOME → ASK_VLM）
             self._start_palletizing()
             return
 
@@ -368,18 +468,68 @@ class PalletizingTask(Node):
             self.get_logger().info(
                 f'Waiting for vision detection... ({self._vision_wait_count}s)')
 
+    def _check_vlm_plan(self):
+        """定时检查 VLM 码放计划是否到达，超时 fallback 到 PLACE_POSITIONS"""
+        if hasattr(self, '_vlm_wait_count'):
+            self._vlm_wait_count += 1
+        else:
+            self._vlm_wait_count = 1
+
+        if self._vlm_plan_received:
+            if hasattr(self, '_vlm_wait_timer') and self._vlm_wait_timer:
+                self.destroy_timer(self._vlm_wait_timer)
+                self._vlm_wait_timer = None
+            self.get_logger().info(
+                f'VLM plan received after {self._vlm_wait_count}s, '
+                f'starting palletizing')
+            self._start_palletizing()
+            return
+
+        if self._vlm_wait_count >= self._vlm_plan_timeout:
+            # 超时：使用 fallback（_get_place_pose 会回退到 PLACE_POSITIONS/PLACE_AREA）
+            if hasattr(self, '_vlm_wait_timer') and self._vlm_wait_timer:
+                self.destroy_timer(self._vlm_wait_timer)
+                self._vlm_wait_timer = None
+            self.get_logger().warn(
+                f'VLM plan timeout ({self._vlm_plan_timeout}s), '
+                f'falling back to PLACE_POSITIONS/PLACE_AREA')
+            self._start_palletizing()
+            return
+
+        if self._vlm_wait_count % 5 == 0:
+            self.get_logger().info(
+                f'Waiting for VLM pallet_plan... ({self._vlm_wait_count}s)')
+
     def _start_palletizing(self):
         """启动码垛任务（视觉模式和非视觉模式统一入口）"""
         # 添加所有物料块为碰撞物体
-        for name in BLOCK_NAMES[:self.num_boxes]:
+        for name in self._block_names[:self.num_boxes]:
             pose = self._get_block_pose(name)
             self._add_block_as_collision(name, pose)
             self.get_logger().info(
                 f'Added {name} as collision object at '
                 f'({pose[0]:.2f}, {pose[1]:.2f}, {pose[2]:.2f})')
 
+        # 逐块闭环模式：初始化剩余物料列表（含尺寸）
+        if self._multi_sku:
+            self._placed_list = []
+            self._remaining_boxes = []
+            for name in self._block_names[:self.num_boxes]:
+                L, W, H = get_box_dimensions(name)
+                self._remaining_boxes.append({
+                    'id': name,
+                    'length': L,
+                    'width': W,
+                    'height': H,
+                })
+            self.get_logger().info(
+                f'逐块闭环模式：初始化 {len(self._remaining_boxes)} 个剩余物料')
+
         self.block_index = 0
         self._retry_count = 0
+        self._ompl_pregrasp_used = False
+        self._force_fallback_next = False
+        self._pregrasp_motion_complete = False
         self.get_logger().info('=== Starting palletizing task! ===')
         self.transition(self.GO_HOME)
 
@@ -392,8 +542,11 @@ class PalletizingTask(Node):
         Returns:
             [x, y, z, qx, qy, qz, qw]
         """
-        # 预定义位姿作为基础
-        base_pose = list(BLOCK_INITIAL_POSES[block_name])
+        # 预定义位姿作为基础（multi_sku 模式下从 VLM 扩展表读取）
+        if self._multi_sku and block_name in BLOCK_INITIAL_POSES_VLM:
+            base_pose = list(BLOCK_INITIAL_POSES_VLM[block_name])
+        else:
+            base_pose = list(BLOCK_INITIAL_POSES[block_name])
 
         if not self._use_vision or self._vision_snapshot is None:
             return base_pose
@@ -424,9 +577,307 @@ class PalletizingTask(Node):
             f'x/y=({x:.3f},{y:.3f}), z={vision_pose[2]:.3f}')
         return vision_pose
 
+    # ==================================================================
+    # 逐块闭环规划：请求 VLM 下一个动作 + 接收响应
+    # ==================================================================
+    def _request_next_action(self):
+        """向 vlm_planner_node 发送单步规划请求
+
+        请求 JSON: {
+            "placed": [{"id":"box_0","x":..,"y":..,"yaw":..,
+                        "length":..,"width":..}, ...],
+            "remaining": [{"id":"box_1","length":..,"width":..}, ...],
+            "place_area": {"center":[x,y],"size":[w,h],"z":z}
+        }
+        """
+        if self._waiting_vlm:
+            self.get_logger().warn('仍在等待上一个 VLM 响应，跳过请求')
+            return
+
+        # 规划下一块前读取 Gazebo 中已放物料的真实位置。摩擦/接触造成的
+        # 微小漂移必须回写 placed，否则下一块仍按旧命令坐标规划，可能重叠。
+        self._refresh_placed_from_gazebo()
+
+        import json as _json
+        req = {
+            'placed': self._placed_list,
+            'remaining': self._remaining_boxes,
+            'required_pick_id': self._next_pick_id,
+            # 上一个 VLM 动作若在机器人侧不可执行，下一轮必须先使用已
+            # 回归验证的几何前瞻动作恢复，不能再次采纳同一不可达动作。
+            'force_fallback': self._force_fallback_next,
+            'place_area': {
+                'center': list(PLACE_AREA['center']),
+                'size': list(PLACE_AREA['size']),
+                'z': PLACE_AREA['z'],
+            },
+        }
+        msg = String()
+        msg.data = _json.dumps(req, ensure_ascii=False)
+        # 先进入等待态再发布，避免 force_fallback 的本地几何规划很快返回
+        # 时，next_action 回调因 _waiting_vlm 尚为 False 而被丢弃。
+        self._waiting_vlm = True
+        self._next_action_req_pub.publish(msg)
+        self.get_logger().info(
+            f'已请求 VLM 下一个动作 '
+            f'(placed={len(self._placed_list)}, '
+            f'remaining={len(self._remaining_boxes)}, '
+            f'required_pick_id={self._next_pick_id}, '
+            f'force_fallback={self._force_fallback_next})')
+
+    def _prepare_next_pick(self):
+        """按已验证可达顺序选择下一 SKU；VLM仅规划它的放置坐标。"""
+        remaining_ids = {r['id'] for r in self._remaining_boxes}
+        pick_id = next(
+            (bid for bid in VALIDATED_PICK_ORDER if bid in remaining_ids),
+            next(iter(remaining_ids), None))
+        if pick_id is None:
+            return False
+        self._next_pick_id = pick_id
+        self._next_place_pose = None
+        self._next_place_yaw = 0.0
+        self._next_action_source = None
+        self._pregrasp_motion_complete = False
+        self.get_logger().info(
+            f'Prepared next validated pick: {pick_id}; '
+            'VLM placement will be requested at PRE_GRASP')
+        return True
+
+    def _refresh_placed_from_gazebo(self):
+        """把已放物料的 Gazebo 实测 x/y 回写到规划和碰撞场景缓存。"""
+        for placed in self._placed_list:
+            block_id = placed.get('id')
+            if not block_id:
+                continue
+            actual_pose = self._gazebo_pose_cache.get(block_id)
+            if actual_pose is None:
+                self.get_logger().warn(
+                    f'No /model_states cache for placed block {block_id}; '
+                    f'keeping last verified pose')
+                continue
+            actual = actual_pose.position
+            old_x = float(placed.get('x', actual.x))
+            old_y = float(placed.get('y', actual.y))
+            drift = math.hypot(actual.x - old_x, actual.y - old_y)
+            if drift > PLACEMENT_DRIFT_WARN:
+                self.get_logger().warn(
+                    f'Placed block drift detected: {block_id} '
+                    f'planned=({old_x:.4f},{old_y:.4f}) '
+                    f'actual=({actual.x:.4f},{actual.y:.4f}) '
+                    f'drift={drift*1000:.1f}mm; updating next VLM input')
+            placed['x'] = actual.x
+            placed['y'] = actual.y
+            cached = self._executed_place_map.get(block_id)
+            if cached is not None:
+                pose, yaw = cached
+                pose = list(pose)
+                pose[0] = actual.x
+                pose[1] = actual.y
+                pose[2] = actual.z
+                self._executed_place_map[block_id] = (pose, yaw)
+
+    def _next_action_callback(self, msg):
+        """接收 vlm_planner_node 返回的单步动作
+
+        动作 JSON: {
+            "pick_id":"box_1","x":0.45,"y":0.20,"yaw":0.0,
+            "source":"vlm"/"fallback","reason":"..."
+        }
+        """
+        if not self._waiting_vlm:
+            return  # 不在等待状态，忽略
+
+        try:
+            import json as _json
+            action = _json.loads(msg.data)
+        except Exception as e:
+            self.get_logger().error(f'next_action JSON 解析失败: {e}')
+            return
+
+        pick_id = action.get('pick_id')
+        if not pick_id:
+            self.get_logger().error(f'next_action 缺少 pick_id: {action}')
+            return
+        if self._next_pick_id is not None and pick_id != self._next_pick_id:
+            self.get_logger().error(
+                f'next_action pick_id={pick_id} does not match required '
+                f'pick {self._next_pick_id}; rejecting action')
+            self._waiting_vlm = False
+            self._force_fallback_next = True
+            self._request_next_action()
+            return
+
+        x = float(action.get('x', 0.0))
+        y = float(action.get('y', 0.0))
+        yaw = float(action.get('yaw', 0.0))
+        source = action.get('source', 'unknown')
+
+        self._next_pick_id = pick_id
+        self._next_place_pose = [x, y, PLACE_AREA['z'], 0.0, 0.0, 0.0, 1.0]
+        self._next_place_yaw = yaw
+        self._next_action_source = source
+        self._force_fallback_next = False
+        self._waiting_vlm = False
+
+        self.get_logger().info(
+            f'=== VLM 下一个动作 (source={source}) ===\n'
+            f'  pick_id={pick_id}, x={x:.3f}, y={y:.3f}, yaw={yaw:.3f}\n'
+            f'  reason={action.get("reason", "N/A")}')
+
+        # 正常路径在 PRE_GRASP 到位、无遮挡 RGB-D ready 后才请求 VLM，
+        # 所以收到坐标后直接进入 GRASP。执行失败恢复路径则需重新回到
+        # PRE_GRASP，但不改变抓取对象。
+        if (self.current_state == self.PRE_GRASP and
+                self._pregrasp_motion_complete):
+            self.transition(self.GRASP)
+        else:
+            self._pregrasp_motion_complete = False
+            self.transition(self.PRE_GRASP)
+
+    def _request_final_capture(self):
+        """回 Home 后请求视觉节点锁存一帧无遮挡的 PLACE_AREA RGB-D。"""
+        # 先进入等待态并建立超时，再发请求，避免视觉响应很快时丢掉 ACK。
+        self.transition(self.WAIT_FINAL_CAPTURE)
+        if self._final_capture_timeout_timer is not None:
+            self.destroy_timer(self._final_capture_timeout_timer)
+        self._final_capture_timeout_timer = self.create_timer(
+            5.0, self._final_capture_timeout)
+        msg = String()
+        msg.data = 'capture_after_home'
+        self._final_capture_req_pub.publish(msg)
+        self.get_logger().info(
+            'HOME reached; requested clean final RGB-D on '
+            '/palletizing/final_place_rgbd_image')
+
+    def _request_place_capture(self):
+        """PRE_GRASP 到位后请求无遮挡 PLACE RGB-D，不改变机械状态。"""
+        self._waiting_place_capture = True
+        if self._place_capture_timeout_timer is not None:
+            self.destroy_timer(self._place_capture_timeout_timer)
+        self._place_capture_timeout_timer = self.create_timer(
+            3.0, self._place_capture_timeout)
+        msg = String()
+        msg.data = f'capture_before_block_{self.block_index}'
+        self._place_capture_req_pub.publish(msg)
+        self.get_logger().info(
+            'Robot is clear of PLACE_AREA; requested fresh RGB-D before '
+            'planning the next block')
+
+    def _place_capture_ready_callback(self, msg):
+        if not self._waiting_place_capture:
+            return
+        self._waiting_place_capture = False
+        if self._place_capture_timeout_timer is not None:
+            self.destroy_timer(self._place_capture_timeout_timer)
+            self._place_capture_timeout_timer = None
+        self.get_logger().info(
+            f'Fresh unobstructed PLACE_AREA RGB-D ready: {msg.data}')
+        self._request_next_action()
+
+    def _place_capture_timeout(self):
+        if self._place_capture_timeout_timer is not None:
+            self.destroy_timer(self._place_capture_timeout_timer)
+            self._place_capture_timeout_timer = None
+        if self._waiting_place_capture:
+            self._waiting_place_capture = False
+            self.get_logger().warn(
+                'Fresh PLACE_AREA RGB-D timed out after 3s; planning with '
+                'the latest available frame')
+            self._request_next_action()
+
+    def _final_capture_ready_callback(self, msg):
+        if self.current_state != self.WAIT_FINAL_CAPTURE:
+            return
+        if self._final_capture_timeout_timer is not None:
+            self.destroy_timer(self._final_capture_timeout_timer)
+            self._final_capture_timeout_timer = None
+        self.get_logger().info(f'Clean final RGB-D captured: {msg.data}')
+        self.transition(self.DONE)
+
+    def _final_capture_timeout(self):
+        if self._final_capture_timeout_timer is not None:
+            self.destroy_timer(self._final_capture_timeout_timer)
+            self._final_capture_timeout_timer = None
+        if self.current_state == self.WAIT_FINAL_CAPTURE:
+            self.get_logger().warn(
+                'Final RGB-D capture timed out after 5s; finishing task')
+            self.transition(self.DONE)
+
+    # ==================================================================
+    # Step 5.4: VLM 码放计划订阅 + _get_place_pose
+    # ==================================================================
+    def _plan_callback(self, msg):
+        """接收 VLM 码放计划 JSON
+
+        plan 结构：
+          {
+            "strategy": "...",
+            "placement": [{"id":"box_0","x":..,"y":..,"z":..,"yaw":..,
+                           "length":..,"width":..}, ...],
+            "pick_order": ["box_0", ...],
+            "source": "vlm" / "fallback" / "replan_fallback"
+          }
+        """
+        try:
+            import json as _json
+            plan = _json.loads(msg.data)
+        except Exception as e:
+            self.get_logger().error(f'VLM plan JSON 解析失败: {e}')
+            return
+
+        source = plan.get('source', 'unknown')
+        # Step 6.2：重规划 plan 总是接受（替换旧 plan）
+        # 首次 plan：接受；后续 latch 重发：忽略；replan_fallback：接受并替换
+        if self._vlm_plan_received and source != 'replan_fallback':
+            # 已有计划，忽略后续 latch 重发
+            return
+
+        self._vlm_plan = plan
+        self._vlm_plan_received = True
+        # 构建 id → yaw 映射
+        self._place_yaw_map = {}
+        for p in plan.get('placement', []):
+            bid = p.get('id')
+            if bid:
+                self._place_yaw_map[bid] = float(p.get('yaw', 0.0))
+        n = len(plan.get('placement', []))
+        tag = ' [REPLAN]' if source == 'replan_fallback' else ''
+        self.get_logger().info(
+            f'Received VLM pallet_plan{tag}: source={source}, '
+            f'{n} placements, strategy={plan.get("strategy", "N/A")[:60]}')
+
+    def _get_place_pose(self, block_name):
+        """获取码放位姿（VLM 优先，fallback PLACE_POSITIONS）
+
+        Returns:
+            ([x, y, z, qx, qy, qz, qw], yaw)
+            yaw: 绕世界 Z 轴旋转弧度（0.0 或 π/2）
+        """
+        if self._multi_sku and self._vlm_plan is not None:
+            for p in self._vlm_plan.get('placement', []):
+                if p.get('id') == block_name:
+                    yaw = float(p.get('yaw', 0.0))
+                    x = float(p.get('x', 0.0))
+                    y = float(p.get('y', 0.0))
+                    z = float(p.get('z', BOX_HALF))
+                    # orientation 用单位四元数，yaw 通过 _make_tip_pose 设置
+                    place_pose = [x, y, z, 0.0, 0.0, 0.0, 1.0]
+                    return place_pose, yaw
+
+        # Fallback：阶段二固定位置
+        if block_name in PLACE_POSITIONS:
+            return list(PLACE_POSITIONS[block_name]), 0.0
+
+        # 兜底：码放区域中心
+        cx, cy = PLACE_AREA['center']
+        z = PLACE_AREA['z']
+        self.get_logger().warn(
+            f'{block_name} 无码放位置，使用 PLACE_AREA 中心 ({cx},{cy})')
+        return [cx, cy, z, 0.0, 0.0, 0.0, 1.0], 0.0
+
     def publish_state(self):
         state_msg = String()
-        block_name = BLOCK_NAMES[self.block_index] if self.block_index < self.num_boxes else 'none'
+        block_name = self._block_names[self.block_index] if self.block_index < self.num_boxes else 'none'
         state_msg.data = f'{self.current_state} ({block_name})'
         self.state_pub.publish(state_msg)
 
@@ -442,8 +893,29 @@ class PalletizingTask(Node):
         idx = self.block_index
 
         if state == self.DONE:
-            self.get_logger().info('=== All blocks palletized! ===')
+            self.get_logger().info(
+                '=== All blocks palletized, home reached, final RGB-D captured! ===')
             self.current_state = self.IDLE
+            return
+        if state == self.ABORTED:
+            self.get_logger().error(
+                '=== Palletizing aborted due to unrecoverable motion failure ===')
+            self.current_state = self.IDLE
+            return
+
+        # 最终收尾状态必须在 idx>=num 判断之前处理，否则最后一块完成后
+        # 会直接 DONE，机械臂没有机会回 Home。
+        if state == self.RETURN_HOME:
+            self.get_logger().info(
+                'All blocks placed; returning robot to HOME before final capture...')
+            self._plan_and_execute_joints(HOME_JOINTS)
+            return
+        if state == self.WAIT_FINAL_CAPTURE:
+            return
+        if state == self.CLEAR_PLACE_VIEW:
+            self._go_to_clear_place_view()
+            return
+        if state == self.WAIT_PLACE_CAPTURE:
             return
 
         if idx >= self.num_boxes:
@@ -452,13 +924,58 @@ class PalletizingTask(Node):
             self.current_state = self.IDLE
             return
 
-        block_name = BLOCK_NAMES[idx]
-        block_pose = self._get_block_pose(block_name)
-        place_pose = PLACE_POSITIONS[block_name]
-
+        # GO_HOME 不需要提前解析 block/place pose，避免打印一条实际上不会
+        # 执行的 FALLBACK_查表“放置坐标来源”。
         if state == self.GO_HOME:
             self._plan_and_execute_joints(HOME_JOINTS)
-        elif state == self.PRE_GRASP:
+            return
+
+        # 逐块闭环模式：ASK_VLM 状态请求 VLM 决定下一个 box
+        if state == self.ASK_VLM:
+            self._request_next_action()
+            return
+
+        # 逐块闭环模式：用 VLM 返回的 pick_id / place_pose
+        if self._multi_sku and self._next_pick_id is not None:
+            block_name = self._next_pick_id
+            block_pose = self._get_block_pose(block_name)
+            place_pose = self._next_place_pose
+            place_yaw = self._next_place_yaw
+            # PRE_GRASP 运动开始时 VLM坐标尚未请求；到位并采集无遮挡图
+            # 后才获得 place_pose。其余状态必须已有规划坐标。
+            if place_pose is None:
+                self.get_logger().info(
+                    f'Pick target prepared: {block_name}; '
+                    'placement pending PRE_GRASP RGB-D + VLM')
+            else:
+                self.get_logger().info(
+                    '=' * 70 + '\n'
+                    f'[放置坐标来源] source={self._next_action_source or "unknown"} '
+                    f'(pick_id={block_name})\n'
+                    f'  place_pose = [x={place_pose[0]:.4f}, '
+                    f'y={place_pose[1]:.4f}, z={place_pose[2]:.4f}]\n'
+                    f'  place_yaw  = {place_yaw:.4f}\n'
+                    f'  -> vlm=VLM原始坐标；vlm_corrected=几何监督修正；'
+                    f'fallback=确定性几何规划。最终坐标均来自 '
+                    f'/palletizing/next_action 的 x/y 字段\n'
+                    + '=' * 70)
+            # ========================================
+        else:
+            block_name = self._block_names[idx]
+            block_pose = self._get_block_pose(block_name)
+            place_pose, place_yaw = self._get_place_pose(block_name)
+            # ===== [DEBUG] fallback 路径来源 =====
+            self.get_logger().info(
+                '=' * 70 + '\n'
+                f'[放置坐标来源] source=FALLBACK_查表 (block={block_name})\n'
+                f'  place_pose = [x={place_pose[0]:.4f}, '
+                f'y={place_pose[1]:.4f}, z={place_pose[2]:.4f}]\n'
+                f'  place_yaw  = {place_yaw:.4f}\n'
+                f'  -> 这些坐标来自 _get_place_pose() 查 PLACE_POSITIONS 表\n'
+                + '=' * 70)
+            # =====================================
+
+        if state == self.PRE_GRASP:
             # PRE_GRASP 在安全高度移动，不需要移除已放置 box 碰撞体
             # 安全高度 0.21m 远高于已放置 box 顶部 0.06m
             self._go_to_pre_grasp(block_pose)
@@ -481,21 +998,21 @@ class PalletizingTask(Node):
             # 安全高度确保物理上不会碰撞，但 MoveIt 碰撞模型可能误判
             self._temp_remove_unpicked_blocks(block_name)
             self._temp_remove_placed_blocks()
-            self._go_to_pre_place(place_pose)
+            self._go_to_pre_place(place_pose, place_yaw)
         elif state == self.PLACE:
             # PLACE 阶段临时移除已放置 box 碰撞体
             # attached box 与相邻已放置 box 间距小，MoveIt 碰撞 padding 会误判
             # PLACE_Z=0.065 有5mm间隙，物理上不会碰撞
             self._temp_remove_placed_blocks()
             self._plan_and_execute_cartesian(
-                place_pose[0], place_pose[1], PLACE_Z)
+                place_pose[0], place_pose[1], PLACE_Z, yaw=place_yaw)
         elif state == self.DETACH:
-            self._do_detach(block_name, place_pose)
+            self._do_detach(block_name, place_pose, place_yaw)
         elif state == self.RETREAT:
             # RETREAT 阶段临时移除已放置 box 碰撞体
             # 垂直上升时 attached box 可能与相邻 box 碰撞检测冲突
             self._temp_remove_placed_blocks()
-            self._go_to_retreat(place_pose)
+            self._go_to_retreat(place_pose, place_yaw)
 
     # ===== Planning Scene 管理 =====
 
@@ -515,20 +1032,33 @@ class PalletizingTask(Node):
         co.operation = CollisionObject.ADD
         self._apply_collision_object(co)
 
-    def _add_block_as_collision(self, block_name, pose_list):
-        """将物料块添加为碰撞物体"""
+    def _add_block_as_collision(self, block_name, pose_list, yaw=0.0):
+        """将物料块添加为碰撞物体（multi_sku 模式下使用动态尺寸 + yaw）"""
         co = CollisionObject()
         co.header.frame_id = 'base_link'
         co.id = block_name
         box = SolidPrimitive()
         box.type = SolidPrimitive.BOX
-        box.dimensions = [BOX_SIZE, BOX_SIZE, BOX_SIZE]
+        # Step 5.3：多 SKU 动态尺寸
+        L, W, H = get_box_dimensions(block_name)
+        # yaw=π/2 时物料长宽方向交换（X 沿 width, Y 沿 length）
+        if abs(yaw - math.pi / 2) < 1e-3:
+            box.dimensions = [W, L, H]
+        else:
+            box.dimensions = [L, W, H]
         co.primitives.append(box)
         pose = Pose()
         pose.position.x = pose_list[0]
         pose.position.y = pose_list[1]
         pose.position.z = pose_list[2]
-        pose.orientation.w = 1.0
+        # yaw 旋转用四元数表示（绕 Z 轴）
+        # 仅 multi_sku 模式才传 yaw，阶段二保持单位四元数
+        if abs(yaw) > 1e-6:
+            half = yaw / 2.0
+            pose.orientation.z = math.sin(half)
+            pose.orientation.w = math.cos(half)
+        else:
+            pose.orientation.w = 1.0
         co.primitive_poses.append(pose)
         co.operation = CollisionObject.ADD
         self._apply_collision_object(co)
@@ -542,8 +1072,8 @@ class PalletizingTask(Node):
         self._apply_collision_object(co)
         self.get_logger().info(f'Removed {block_name} from world collision objects')
 
-    def _attach_block(self, block_name):
-        """将物料块附着到suction_tip_link"""
+    def _attach_block(self, block_name, yaw=0.0):
+        """将物料块附着到suction_tip_link（支持 yaw 旋转）"""
         # 先保险性移除world collision object
         self._remove_block_collision(block_name)
 
@@ -552,19 +1082,27 @@ class PalletizingTask(Node):
         aco.object.id = block_name
         aco.object.header.frame_id = EE_LINK
 
+        # Step 5.3：动态尺寸 + yaw 旋转后长宽交换
+        L, W, H = get_box_dimensions(block_name)
         box = SolidPrimitive()
         box.type = SolidPrimitive.BOX
-        box.dimensions = [BOX_SIZE, BOX_SIZE, BOX_SIZE]
+        if abs(yaw - math.pi / 2) < 1e-3:
+            # 旋转 90°：在 tip 坐标系下 X 方向变 width, Y 方向变 length
+            box.dimensions = [W, L, H]
+        else:
+            box.dimensions = [L, W, H]
         aco.object.primitives.append(box)
 
         # 物料块相对于suction_tip_link的位姿
         # suction_tip_link原点 = 吸盘接触面
         # 吸盘朝下时，suction_tip_link的+z方向指向世界坐标系下方
-        # 物料中心在接触面下方BOX_HALF处 = tip的+z方向偏移BOX_HALF
+        # 物料中心在接触面下方H/2处 = tip的+z方向偏移H/2
+        # yaw 旋转由 tip 自身的 orientation 体现（_make_tip_pose 设置），
+        # attached object 在 tip 坐标系下不需要再旋转
         pose = Pose()
         pose.position.x = 0.0
         pose.position.y = 0.0
-        pose.position.z = BOX_HALF  # 0.03
+        pose.position.z = H / 2.0  # 物料块高度的一半
         pose.orientation.w = 1.0
         aco.object.primitive_poses.append(pose)
         aco.object.operation = CollisionObject.ADD
@@ -575,10 +1113,12 @@ class PalletizingTask(Node):
         ]
 
         self._apply_attached_collision_object(aco)
-        self.get_logger().info(f'Attached {block_name} to {EE_LINK} in Planning Scene')
+        self.get_logger().info(
+            f'Attached {block_name} to {EE_LINK} in Planning Scene '
+            f'(dims={box.dimensions}, yaw={yaw:.3f})')
 
-    def _detach_block(self, block_name, place_pose_list):
-        """从末端执行器解绑物料块，并添加到目标位置"""
+    def _detach_block(self, block_name, place_pose_list, yaw=0.0):
+        """从末端执行器解绑物料块，并添加到目标位置（含 yaw）"""
         # 1. 从末端解绑
         aco = AttachedCollisionObject()
         aco.link_name = EE_LINK
@@ -586,13 +1126,16 @@ class PalletizingTask(Node):
         aco.object.operation = CollisionObject.REMOVE
         self._apply_attached_collision_object(aco)
 
-        # 2. 将物料块添加到目标位置作为world collision object
-        self._add_block_as_collision(block_name, place_pose_list)
+        # 2. 将物料块添加到目标位置作为world collision object（含 yaw）
+        self._add_block_as_collision(block_name, place_pose_list, yaw=yaw)
 
         self._placed_blocks.append(block_name)
+        self._executed_place_map[block_name] = (
+            list(place_pose_list), float(yaw))
         self.get_logger().info(
             f'Detached {block_name}, added at place position '
-            f'({place_pose_list[0]}, {place_pose_list[1]}, {place_pose_list[2]})')
+            f'({place_pose_list[0]}, {place_pose_list[1]}, {place_pose_list[2]}) '
+            f'yaw={yaw:.3f}')
 
     def _apply_collision_object(self, co):
         ps = PlanningScene()
@@ -624,7 +1167,7 @@ class PalletizingTask(Node):
         在 DETACH 阶段通过 _restore_all_temp_blocks 恢复。
         """
         self._removed_unpicked_blocks = []
-        for name in BLOCK_NAMES[:self.num_boxes]:
+        for name in self._block_names[:self.num_boxes]:
             # 跳过当前 block（已 attached）、已放置的 block
             if name == current_block_name or name in self._placed_blocks:
                 continue
@@ -637,10 +1180,13 @@ class PalletizingTask(Node):
                 f'{self._removed_unpicked_blocks}')
 
     def _restore_placed_blocks(self):
-        """恢复之前临时移除的已放置 box 碰撞体"""
+        """恢复之前临时移除的已放置 box 碰撞体（含 yaw）"""
         for block_name in self._removed_placed_blocks:
-            place_pose = PLACE_POSITIONS[block_name]
-            self._add_block_as_collision(block_name, place_pose)
+            if block_name in self._executed_place_map:
+                place_pose, yaw = self._executed_place_map[block_name]
+            else:
+                place_pose, yaw = self._get_place_pose(block_name)
+            self._add_block_as_collision(block_name, place_pose, yaw=yaw)
         if self._removed_placed_blocks:
             self.get_logger().info(
                 f'Restored placed blocks to scene: '
@@ -652,7 +1198,8 @@ class PalletizingTask(Node):
         self._restore_placed_blocks()
         for block_name in self._removed_unpicked_blocks:
             pose = self._get_block_pose(block_name)
-            self._add_block_as_collision(block_name, pose)
+            # 未拾取 box 的 yaw 始终是 0（spawn 时无旋转）
+            self._add_block_as_collision(block_name, pose, yaw=0.0)
         if self._removed_unpicked_blocks:
             self.get_logger().info(
                 f'Restored unpicked blocks to scene: '
@@ -788,7 +1335,7 @@ class PalletizingTask(Node):
             self._post_attach_timer = None
         self.transition(self.LIFT)
 
-    def _do_detach(self, block_name, place_pose):
+    def _do_detach(self, block_name, place_pose, yaw=0.0):
         """Step 9+10: 先精确放置box，再停止吸盘跟随，再更新Planning Scene
 
         流程：
@@ -798,6 +1345,11 @@ class PalletizingTask(Node):
         4. 更新 Planning Scene
         5. 恢复所有临时移除的碰撞体
         """
+        # 计算 yaw 对应的四元数（绕世界 Z 轴）
+        half = yaw / 2.0
+        qz = math.sin(half)
+        qw = math.cos(half)
+
         # 1. 先用 SetEntityState 将箱子精确放置到目标位置
         # box 此时仍被吸盘固定，先定位到目标位置
         new_state = EntityState()
@@ -807,8 +1359,8 @@ class PalletizingTask(Node):
         new_state.pose.position.z = place_pose[2]
         new_state.pose.orientation.x = 0.0
         new_state.pose.orientation.y = 0.0
-        new_state.pose.orientation.z = 0.0
-        new_state.pose.orientation.w = 1.0
+        new_state.pose.orientation.z = qz
+        new_state.pose.orientation.w = qw
         new_state.reference_frame = 'world'
         # twist=0: 确保放置到位时速度为零
         new_state.twist = Twist()
@@ -821,7 +1373,7 @@ class PalletizingTask(Node):
         if future_set.result() is not None and future_set.result().success:
             self.get_logger().info(
                 f'Positioned {block_name} at ({place_pose[0]:.3f}, '
-                f'{place_pose[1]:.3f}, {place_pose[2]:.3f}) via Gazebo')
+                f'{place_pose[1]:.3f}, {place_pose[2]:.3f}) yaw={yaw:.3f} via Gazebo')
         else:
             self.get_logger().warn(
                 f'Failed to position {block_name} via Gazebo SetEntityState!')
@@ -849,8 +1401,8 @@ class PalletizingTask(Node):
         new_state2.pose.position.z = place_pose[2]
         new_state2.pose.orientation.x = 0.0
         new_state2.pose.orientation.y = 0.0
-        new_state2.pose.orientation.z = 0.0
-        new_state2.pose.orientation.w = 1.0
+        new_state2.pose.orientation.z = qz
+        new_state2.pose.orientation.w = qw
         new_state2.reference_frame = 'world'
         new_state2.twist = Twist()
 
@@ -862,16 +1414,28 @@ class PalletizingTask(Node):
         if future_set2.result() is not None and future_set2.result().success:
             self.get_logger().info(
                 f'Re-positioned {block_name} after detach at '
-                f'({place_pose[0]:.3f}, {place_pose[1]:.3f}, {place_pose[2]:.3f})')
+                f'({place_pose[0]:.3f}, {place_pose[1]:.3f}, {place_pose[2]:.3f}) '
+                f'yaw={yaw:.3f}')
         else:
             self.get_logger().warn(
                 f'Failed to re-position {block_name} after detach')
 
-        # 3. 用GetEntityState验证放置位置
-        self._verify_gazebo_placement(block_name, place_pose)
+        # 3. 等待 ODE 接触约束和摩擦稳定后再验位。之前“立即验位=0误差”
+        # 只验证了 teleport 结果，捕捉不到随后数百毫秒发生的滑移。
+        time.sleep(PLACEMENT_SETTLE_SEC)
+        settled = self._verify_gazebo_placement(block_name, place_pose)
 
-        # 4. MoveIt2更新Planning Scene
-        self._detach_block(block_name, place_pose)
+        # 后续碰撞场景使用稳定后的 Gazebo 实测位姿，而不是 teleport 的命令
+        # 位姿。这样当前块发生毫米级位移时，下一次运动规划不会仍把它放在
+        # 旧位置，也不会掩盖真实接触状态。
+        settled_pose = list(place_pose)
+        if settled is not None:
+            settled_pose[0] = settled[0]
+            settled_pose[1] = settled[1]
+            settled_pose[2] = settled[2]
+
+        # 4. MoveIt2更新Planning Scene（含 yaw）
+        self._detach_block(block_name, settled_pose, yaw=yaw)
 
         # 5. 恢复所有临时移除的碰撞体
         self._restore_all_temp_blocks()
@@ -891,7 +1455,7 @@ class PalletizingTask(Node):
         if result is None or not result.success:
             self.get_logger().warn(
                 f'Cannot verify {block_name} position via GetEntityState!')
-            return
+            return None
 
         actual = result.state.pose.position
         err_x = abs(actual.x - expected_pose[0])
@@ -908,6 +1472,7 @@ class PalletizingTask(Node):
         if max_err > 0.005:
             self.get_logger().error(
                 f'Gazebo placement error too large: {max_err:.4f}m > 0.005m!')
+        return (actual.x, actual.y, actual.z, max_err)
 
     # ===== MoveIt2 规划+执行 =====
 
@@ -1085,11 +1650,14 @@ class PalletizingTask(Node):
             goal_msg, feedback_callback=self._feedback_callback)
         send_future.add_done_callback(self._goal_response_callback)
 
-    def _make_tip_pose(self, x, y, z):
+    def _make_tip_pose(self, x, y, z, yaw=0.0):
         """统一创建 suction_tip_link 目标位姿（用于 Cartesian waypoint）
 
         如果 IK_TARGET_LINK == 'ee_link'，需要补偿 EE_TO_TIP_OFFSET。
         如果 IK_TARGET_LINK == 'suction_tip_link'，z 直接就是目标值。
+        yaw: 绕世界 Z 轴的旋转弧度（0 或 π/2）。吸盘本身是旋转对称的，
+            通过 wrist3_joint 实现 yaw 旋转。EE_ORIENTATION_DOWN 表示
+            "tool0 朝下"，再叠加绕 Z 轴的 yaw 旋转。
         """
         pose = Pose()
         pose.position.x = x
@@ -1098,9 +1666,34 @@ class PalletizingTask(Node):
             pose.position.z = z + EE_TO_TIP_OFFSET
         else:
             pose.position.z = z
-        pose.orientation = Quaternion(
-            x=EE_ORIENTATION_DOWN[0], y=EE_ORIENTATION_DOWN[1],
-            z=EE_ORIENTATION_DOWN[2], w=EE_ORIENTATION_DOWN[3])
+
+        if abs(yaw) < 1e-6:
+            # 无旋转：直接使用朝下姿态
+            pose.orientation = Quaternion(
+                x=EE_ORIENTATION_DOWN[0], y=EE_ORIENTATION_DOWN[1],
+                z=EE_ORIENTATION_DOWN[2], w=EE_ORIENTATION_DOWN[3])
+        else:
+            # 在朝下姿态基础上叠加绕世界 Z 轴的 yaw 旋转
+            # 朝下四元数 q_down + yaw 四元数 q_yaw（绕 Z 轴）
+            # 组合：q = q_yaw * q_down（世界坐标系下先应用 q_down，再旋转 yaw）
+            qx, qy, qz, qw = EE_ORIENTATION_DOWN
+            # yaw 绕 Z 轴的四元数
+            half = yaw / 2.0
+            yz = math.sin(half)
+            yw = math.cos(half)
+            # 四元数乘法 q = q_yaw * q_down
+            # q_yaw = (0, 0, yz, yw), q_down = (qx, qy, qz, qw)
+            # 标准乘法 (a1,a2,a3,a4) * (b1,b2,b3,b4):
+            #   r1 = a4*b1 + a1*b4 + a2*b3 - a3*b2
+            #   r2 = a4*b2 - a1*b3 + a2*b4 + a3*b1
+            #   r3 = a4*b3 + a1*b2 - a2*b1 + a3*b4
+            #   r4 = a4*b4 - a1*b1 - a2*b2 - a3*b3
+            # 代入 a=(0,0,yz,yw), b=(qx,qy,qz,qw):
+            pose.orientation = Quaternion(
+                x=yw*qx - yz*qy,
+                y=yw*qy + yz*qx,
+                z=yw*qz + yz*qw,
+                w=yw*qw - yz*qz)
         return pose
 
     def _get_tip_position_base(self):
@@ -1123,19 +1716,22 @@ class PalletizingTask(Node):
         """PRE_GRASP 阶段：第一块用 RRTstar，后续用 Cartesian 安全过渡"""
         target_x, target_y = block_pose[0], block_pose[1]
 
-        if self.block_index == 0:
-            # 第一块：RRTstar OMPL 规划
+        if not self._ompl_pregrasp_used:
+            # 整场任务只允许第一次 PRE_GRASP 使用 OMPL。即使该次物料
+            # 后续失败，恢复流程也不能再次调用 OMPL。
+            self._ompl_pregrasp_used = True
             self.get_logger().info(
-                f'PRE_GRASP block 0: using {PRE_GRASP_PLANNER_ID}')
+                f'PRE_GRASP first attempt: using {PRE_GRASP_PLANNER_ID}')
             self._plan_and_execute_pose(target_x, target_y, PRE_GRASP_Z)
             return
 
         # 第二块及以后：优先 Cartesian 多 waypoint 安全过渡
         tip_pos = self._get_tip_position_base()
         if tip_pos is None:
-            self.get_logger().warn(
-                'Cannot get tip position, fallback to OMPL for PRE_GRASP')
-            self._plan_and_execute_pose(target_x, target_y, PRE_GRASP_Z)
+            self.get_logger().error(
+                'Cannot get tip position for Cartesian PRE_GRASP; '
+                'OMPL/HOME fallback is disabled after the first block')
+            self._on_failure()
             return
 
         cur_x, cur_y, cur_z = tip_pos
@@ -1149,19 +1745,52 @@ class PalletizingTask(Node):
         # 如果当前低于安全高度，先升到安全高度
         if cur_z < SAFE_TRANSIT_Z - 0.01:
             waypoints.append(self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z))
-        # 水平移动到目标上方
+        # 后续抓取也走与 PRE_PLACE 相同的安全走廊，避免从上一次放置/失败
+        # 位姿斜穿 IK 不连续区。全程仍是 Cartesian。
+        if abs(cur_x - CLEAR_VIEW_X) > 0.01:
+            waypoints.append(
+                self._make_tip_pose(CLEAR_VIEW_X, cur_y, SAFE_TRANSIT_Z))
+        if abs(cur_y - CLEAR_VIEW_Y) > 0.01:
+            waypoints.append(
+                self._make_tip_pose(
+                    CLEAR_VIEW_X, CLEAR_VIEW_Y, SAFE_TRANSIT_Z))
+        # 从走廊移动到目标上方
         waypoints.append(self._make_tip_pose(target_x, target_y, SAFE_TRANSIT_Z))
         # 下降到 PRE_GRASP 高度
         waypoints.append(self._make_tip_pose(target_x, target_y, PRE_GRASP_Z))
 
         self._plan_and_execute_cartesian_waypoints(waypoints)
 
-    def _go_to_pre_place(self, place_pose):
+    def _go_to_clear_place_view(self):
+        """Cartesian 移到取料区上方，使码放区域在相机中无遮挡。"""
+        tip_pos = self._get_tip_position_base()
+        if tip_pos is None:
+            self.get_logger().error(
+                'Cannot get tip position for CLEAR_PLACE_VIEW')
+            self._on_failure()
+            return
+        cur_x, cur_y, cur_z = tip_pos
+        waypoints = []
+        if cur_z < SAFE_TRANSIT_Z - 0.01:
+            waypoints.append(
+                self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z))
+        waypoints.append(
+            self._make_tip_pose(CLEAR_VIEW_X, CLEAR_VIEW_Y, SAFE_TRANSIT_Z))
+        self.get_logger().info(
+            f'CLEAR_PLACE_VIEW: Cartesian transit from '
+            f'({cur_x:.3f},{cur_y:.3f},{cur_z:.3f}) to pick-area clear '
+            f'point ({CLEAR_VIEW_X:.3f},{CLEAR_VIEW_Y:.3f},'
+            f'{SAFE_TRANSIT_Z:.3f}) before RGB-D capture')
+        self._plan_and_execute_cartesian_waypoints(waypoints)
+
+    def _go_to_pre_place(self, place_pose, yaw=0.0):
         """PRE_PLACE 阶段：使用安全高度过渡，避免碰撞未拾取的 box
 
         LIFT 后 tip 在 LIFT_Z (0.18m)，需要水平移动到 place 位置。
         直接水平移动可能穿过未拾取 box 的区域，导致碰撞。
         使用 SAFE_TRANSIT_Z 安全高度过渡。
+        过渡段保持 yaw=0（刚拾取姿态），下降到 PRE_PLACE 时切换为 place_yaw，
+        避免在过渡段旋转引发 IK 失败。
         """
         target_x, target_y = place_pose[0], place_pose[1]
 
@@ -1170,7 +1799,7 @@ class PalletizingTask(Node):
             self.get_logger().warn(
                 'Cannot get tip position, direct Cartesian for PRE_PLACE')
             self._plan_and_execute_cartesian(
-                target_x, target_y, PRE_PLACE_Z)
+                target_x, target_y, PRE_PLACE_Z, yaw=yaw)
             return
 
         cur_x, cur_y, cur_z = tip_pos
@@ -1178,24 +1807,37 @@ class PalletizingTask(Node):
             f'PRE_PLACE: Cartesian safe transit '
             f'from ({cur_x:.3f},{cur_y:.3f},{cur_z:.3f}) '
             f'to ({target_x:.3f},{target_y:.3f},{PRE_PLACE_Z:.3f}) '
-            f'safe_z={SAFE_TRANSIT_Z:.3f}')
+            f'safe_z={SAFE_TRANSIT_Z:.3f} yaw={yaw:.3f}')
 
         waypoints = []
-        # 如果当前低于安全高度，先升到安全高度
+        # 如果当前低于安全高度，先升到安全高度（yaw=0，刚拾取状态）
         if cur_z < SAFE_TRANSIT_Z - 0.01:
             waypoints.append(self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z))
-        # 水平移动到目标上方
+        # 先走取放区之间的安全 Cartesian 走廊。直接从随机取料点斜穿
+        # 到码放点会在 x≈0.35、y≈-0.12 附近进入该机械臂构型的 IK
+        # 不连续区（box_1→(0.40,0.09) 实测只能完成 43.1%）。先沿 X
+        # 到 x=0.45，再沿 Y 到 y=-0.10，可保持同一 IK 分支。
+        if abs(cur_x - CLEAR_VIEW_X) > 0.01:
+            waypoints.append(
+                self._make_tip_pose(CLEAR_VIEW_X, cur_y, SAFE_TRANSIT_Z))
+        if abs(cur_y - CLEAR_VIEW_Y) > 0.01:
+            waypoints.append(
+                self._make_tip_pose(
+                    CLEAR_VIEW_X, CLEAR_VIEW_Y, SAFE_TRANSIT_Z))
+        # 从安全走廊移动到目标上方（yaw=0，避免在过渡段旋转）
         waypoints.append(self._make_tip_pose(target_x, target_y, SAFE_TRANSIT_Z))
-        # 下降到 PRE_PLACE 高度
-        waypoints.append(self._make_tip_pose(target_x, target_y, PRE_PLACE_Z))
+        # 下降到 PRE_PLACE 高度，并在此步切换到 place_yaw
+        waypoints.append(self._make_tip_pose(target_x, target_y, PRE_PLACE_Z, yaw=yaw))
 
         self._plan_and_execute_cartesian_waypoints(waypoints)
 
-    def _go_to_retreat(self, place_pose):
+    def _go_to_retreat(self, place_pose, yaw=0.0):
         """RETREAT 阶段：从 PLACE_Z 上升到安全高度
 
         DETACH 后 box 已放下，机械臂需要退回。
         直接升到 SAFE_TRANSIT_Z，为下一轮 PRE_GRASP 做准备。
+        上升时保持 place_yaw，避免姿态突变（box 已 detach，无碰撞风险）。
+        下一轮 PRE_GRASP 的第一个 waypoint 会重置 yaw=0。
         """
         target_x, target_y = place_pose[0], place_pose[1]
 
@@ -1204,25 +1846,25 @@ class PalletizingTask(Node):
             self.get_logger().warn(
                 'Cannot get tip position, direct Cartesian for RETREAT')
             self._plan_and_execute_cartesian(
-                target_x, target_y, SAFE_TRANSIT_Z)
+                target_x, target_y, SAFE_TRANSIT_Z, yaw=yaw)
             return
 
         cur_x, cur_y, cur_z = tip_pos
         self.get_logger().info(
             f'RETREAT: Cartesian safe transit '
             f'from ({cur_x:.3f},{cur_y:.3f},{cur_z:.3f}) '
-            f'to ({cur_x:.3f},{cur_y:.3f},{SAFE_TRANSIT_Z:.3f})')
+            f'to ({cur_x:.3f},{cur_y:.3f},{SAFE_TRANSIT_Z:.3f}) yaw={yaw:.3f}')
 
         # 只上升，不水平移动（避免碰撞已放置的 box）
         waypoints = []
-        waypoints.append(self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z))
+        waypoints.append(self._make_tip_pose(cur_x, cur_y, SAFE_TRANSIT_Z, yaw=yaw))
 
         self._plan_and_execute_cartesian_waypoints(waypoints)
 
-    def _plan_and_execute_cartesian(self, x, y, z):
+    def _plan_and_execute_cartesian(self, x, y, z, yaw=0.0):
         """计算并执行笛卡尔直线轨迹（单 waypoint 便捷方法）"""
         self._plan_and_execute_cartesian_waypoints(
-            [self._make_tip_pose(x, y, z)])
+            [self._make_tip_pose(x, y, z, yaw=yaw)])
 
     def _plan_and_execute_cartesian_waypoints(self, waypoints):
         """计算并执行笛卡尔多 waypoint 轨迹"""
@@ -1272,6 +1914,11 @@ class PalletizingTask(Node):
             return CARTESIAN_MIN_FRACTION_ATTACHED
         elif state == self.PRE_GRASP and self.block_index > 0:
             return CARTESIAN_MIN_FRACTION_PRE_GRASP_TRANSIT
+        elif state == self.CLEAR_PLACE_VIEW:
+            # 该状态只负责让机械臂离开码放区后拍照，不要求严格抵达
+            # 名义观察点。对于最不利的 y=0.36 起点，70% 轨迹也会到达
+            # y<0.04，已经越过 PLACE_AREA 的 y=0.06 下边界。
+            return CARTESIAN_MIN_FRACTION_CLEAR_VIEW
         else:
             return CARTESIAN_MIN_FRACTION_NORMAL
 
@@ -1325,6 +1972,11 @@ class PalletizingTask(Node):
                 f'{self.current_state} Cartesian path only {fraction*100:.1f}% '
                 f'(need {required*100:.1f}%)')
             self._executing = False
+            # 同一起始构型和 waypoint 的 PRE_PLACE fraction 是确定性的；
+            # 多 SKU 模式重复三次只会得到相同结果并让已吸附物料悬停。
+            # 直接触发安全解绑 + 一轮几何可达动作恢复。
+            if self._multi_sku and self.current_state == self.PRE_PLACE:
+                self._retry_count = self._max_retries - 1
             if self.current_state in NO_OMPL_FALLBACK_STATES:
                 self.get_logger().error(
                     f'State {self.current_state} does not allow OMPL fallback!')
@@ -1378,21 +2030,21 @@ class PalletizingTask(Node):
         LIFT/PRE_PLACE/RETREAT: 直接 OMPL 规划到目标。
         """
         state = self.current_state
-        block_name = BLOCK_NAMES[self.block_index]
+        block_name = self._block_names[self.block_index]
         block_pose = self._get_block_pose(block_name)
+        place_pose, _ = self._get_place_pose(block_name)
 
         if state == self.PRE_GRASP:
-            # PRE_GRASP fallback: 先回 HOME 再规划到目标
-            # 避免从当前位置直接 OMPL 规划产生不安全路径
-            self.get_logger().info(
-                'PRE_GRASP OMPL fallback: going HOME first, then to target')
-            self._go_home_then_pose(
-                block_pose[0], block_pose[1], PRE_GRASP_Z)
+            self.get_logger().error(
+                'PRE_GRASP OMPL/HOME fallback is disabled; only block 0 '
+                'may use OMPL explicitly')
+            self._on_failure()
         elif state == self.LIFT:
             self._plan_and_execute_pose(
                 block_pose[0], block_pose[1], LIFT_Z, fast_mode=True)
         elif state == self.PRE_PLACE:
-            place_pose = PLACE_POSITIONS[block_name]
+            # OMPL fallback 不传 yaw（朝向约束固定 EE_ORIENTATION_DOWN），
+            # yaw 切换由 PLACE 阶段的 Cartesian waypoint 处理
             self._plan_and_execute_pose(
                 place_pose[0], place_pose[1], PRE_PLACE_Z, fast_mode=True)
         elif state == self.RETREAT:
@@ -1514,9 +2166,19 @@ class PalletizingTask(Node):
 
         if state == self.GO_HOME:
             if self.block_index < self.num_boxes:
-                self.transition(self.PRE_GRASP)
+                if self._multi_sku:
+                    # 机械主链直接进入首块 PRE_GRASP；到位后拍摄码放区
+                    # 并请求 VLM 为指定 SKU 给出放置坐标。
+                    if self._prepare_next_pick():
+                        self.transition(self.PRE_GRASP)
+                else:
+                    self.transition(self.PRE_GRASP)
             else:
                 self.transition(self.DONE)
+        elif state == self.RETURN_HOME:
+            self._request_final_capture()
+        elif state == self.CLEAR_PLACE_VIEW:
+            self._request_place_capture()
         elif state == self.PRE_GRASP:
             # 检查是否有 pending pose target（HOME→pose 两步规划）
             if hasattr(self, '_pending_pose_target') and self._pending_pose_target:
@@ -1526,7 +2188,11 @@ class PalletizingTask(Node):
                     f'Step 2/2: Planning OMPL to target ({x:.3f},{y:.3f},{z:.3f})')
                 self._plan_and_execute_pose(x, y, z, fast_mode=True)
                 return
-            self.transition(self.GRASP)
+            self._pregrasp_motion_complete = True
+            if self._multi_sku and self._next_place_pose is None:
+                self._request_place_capture()
+            else:
+                self.transition(self.GRASP)
         elif state == self.GRASP:
             self.transition(self.ATTACH)
         elif state == self.LIFT:
@@ -1536,24 +2202,128 @@ class PalletizingTask(Node):
         elif state == self.PLACE:
             self.transition(self.DETACH)
         elif state == self.RETREAT:
+            # 逐块闭环模式：记录已放置 box，更新剩余列表，回到 ASK_VLM
+            if self._multi_sku and self._next_pick_id is not None:
+                L, W, _ = get_box_dimensions(self._next_pick_id)
+                executed = self._executed_place_map.get(
+                    self._next_pick_id,
+                    (self._next_place_pose, self._next_place_yaw))
+                actual_pose = executed[0]
+                self._placed_list.append({
+                    'id': self._next_pick_id,
+                    'x': actual_pose[0],
+                    'y': actual_pose[1],
+                    'yaw': self._next_place_yaw,
+                    'length': L,
+                    'width': W,
+                })
+                # 从剩余列表移除
+                self._remaining_boxes = [
+                    r for r in self._remaining_boxes
+                    if r['id'] != self._next_pick_id]
+                self.get_logger().info(
+                    f'Placed {self._next_pick_id} '
+                    f'(placed={len(self._placed_list)}, '
+                    f'remaining={len(self._remaining_boxes)})')
+
             self.block_index += 1
             self.get_logger().info(
                 f'Block {self.block_index}/{self.num_boxes} placed!')
             if self.block_index < self.num_boxes:
-                # 直接进入下一个块的PRE_GRASP，跳过GO_HOME
-                self.transition(self.PRE_GRASP)
+                if self._multi_sku and self._remaining_boxes:
+                    # 恢复已验证机械主链：RETREAT 后直接准备下一块并
+                    # Cartesian PRE_GRASP；到位后再拍图调用 VLM。
+                    if self._prepare_next_pick():
+                        self.transition(self.PRE_GRASP)
+                else:
+                    self.transition(self.PRE_GRASP)
             else:
-                self.transition(self.DONE)
+                self.transition(self.RETURN_HOME)
 
     def _on_failure(self):
-        """运动失败处理"""
+        """运动失败处理
+
+        Step 6.1：失败物料追踪 + 重规划触发
+        - 累计失败物料到 _failed_blocks
+        - 若 multi_sku 模式且失败数 >= 2，标记 _replan_requested=True，
+          请求 vlm_planner_node 重规划（通过 /palletizing/pallet_plan 重新发布）
+        """
         self._executing = False
         # 清除两步规划状态
         self._pending_pose_target = None
         self._retry_count += 1
+
+        # CLEAR_PLACE_VIEW 是一次放置完成后的辅助观察运动，不代表物料
+        # 抓取或放置失败。过去复用通用失败分支会错误递增 block_index、
+        # 清空 next_action 后转入静态查表 PRE_GRASP，造成重复抓取 box_4
+        # 并最终绕过 RETURN_HOME。观察位连续失败时直接使用 RETREAT 后的
+        # 最新 RGB-D 继续 ASK_VLM，绝不能修改物料计数或剩余集合。
+        if self.current_state == self.CLEAR_PLACE_VIEW:
+            if self._retry_count >= self._max_retries:
+                self.get_logger().warn(
+                    'CLEAR_PLACE_VIEW failed after max retries; keeping '
+                    'block accounting unchanged and capturing from the '
+                    'current safe RETREAT pose')
+                self._retry_count = 0
+                self._request_place_capture()
+            else:
+                self.get_logger().warn(
+                    f'Retrying {self.current_state} '
+                    f'({self._retry_count}/{self._max_retries})...')
+                self._retry_timer = self.create_timer(
+                    1.0, self._delayed_retry)
+            return
+
         if self._retry_count >= self._max_retries:
+            # 多 SKU 逐步闭环不能使用下方旧的“block_index++ 后查表继续”
+            # 恢复方式。block_index 表示成功放置数，而不是尝试次数；递增
+            # 会让 _next_pick_id 与数组索引失配，并可能瞬移无关实体。
+            if self._multi_sku and self._next_pick_id is not None:
+                failed_name = self._next_pick_id
+                failed_state = self.current_state
+                if failed_state == self.PRE_GRASP:
+                    self.get_logger().error(
+                        f'PRE_GRASP for required {failed_name} remained '
+                        'unreachable after retries; aborting instead of '
+                        'looping or changing the validated pick order')
+                    self._retry_count = 0
+                    self.transition(self.ABORTED)
+                    return
+                self.get_logger().error(
+                    f'Max retries reached for {failed_state} while handling '
+                    f'{failed_name}; preserving placed count and requesting '
+                    'a geometry fallback action')
+                if failed_name not in self._failed_blocks:
+                    self._failed_blocks.append(failed_name)
+
+                if failed_state in [self.LIFT, self.PRE_PLACE, self.PLACE,
+                                    self.DETACH, self.RETREAT]:
+                    self.get_logger().info(
+                        f'Emergency detach actual target {failed_name} '
+                        'without Gazebo repositioning')
+                    self._emergency_detach(failed_name)
+
+                self._retry_count = 0
+                self._restore_all_temp_blocks()
+                self._next_place_pose = None
+                self._next_action_source = None
+                self._waiting_vlm = False
+                self._force_fallback_next = True
+                self._pregrasp_motion_complete = False
+                self._request_next_action()
+                return
+
             self.get_logger().error(
                 f'Max retries reached for {self.current_state}, skipping block')
+
+            # 记录失败物料（Step 6.1）
+            if self.block_index < self.num_boxes:
+                failed_name = self._block_names[self.block_index]
+                if failed_name not in self._failed_blocks:
+                    self._failed_blocks.append(failed_name)
+                    self.get_logger().warn(
+                        f'失败物料追踪: {failed_name} 加入失败列表 '
+                        f'(累计 {len(self._failed_blocks)})')
 
             # 如果当前已吸附（ATTACH之后的状态），必须先DETACH
             if self.current_state in [self.LIFT, self.PRE_PLACE, self.PLACE,
@@ -1566,6 +2336,16 @@ class PalletizingTask(Node):
             self.block_index += 1
             # 恢复所有临时移除的碰撞体
             self._restore_all_temp_blocks()
+
+            # Step 6.1：失败数 >= 2 且 multi_sku，触发重规划
+            if (self._multi_sku and not self._replan_requested
+                    and len(self._failed_blocks) >= 2):
+                self._replan_requested = True
+                self.get_logger().warn(
+                    f'累计失败 {len(self._failed_blocks)} 个物料，'
+                    f'请求 VLM 重规划（清除已成功放置的物料，重新发布计划）')
+                self._request_replan()
+
             if self.block_index >= self.num_boxes:
                 self.transition(self.DONE)
             else:
@@ -1577,6 +2357,33 @@ class PalletizingTask(Node):
             # 延迟1秒后重试，避免控制器还没准备好
             self._retry_timer = self.create_timer(1.0, self._delayed_retry)
 
+    def _request_replan(self):
+        """请求 vlm_planner_node 重规划（Step 6.1）
+
+        策略：通过 latch topic /palletizing/replan_request 发布失败物料列表。
+        vlm_planner_node 订阅后，剔除已成功放置的物料和失败物料，重新生成计划。
+        注意：当前实现仅记录请求，实际重规划由 vlm_planner_node 在
+        Step 6.2 中实现（订阅 /palletizing/replan_request）。
+        """
+        try:
+            from std_msgs.msg import String as _String
+            import json as _json
+            if not hasattr(self, '_replan_pub'):
+                self._replan_pub = self.create_publisher(
+                    _String, '/palletizing/replan_request', 1)
+            msg = _String()
+            msg.data = _json.dumps({
+                'failed_blocks': self._failed_blocks,
+                'placed_blocks': self._placed_blocks,
+                'reason': 'max_retries_exceeded',
+            })
+            self._replan_pub.publish(msg)
+            self.get_logger().info(
+                f'已发布重规划请求: failed={self._failed_blocks}, '
+                f'placed={self._placed_blocks}')
+        except Exception as e:
+            self.get_logger().error(f'发布重规划请求失败: {e}')
+
     def _delayed_retry(self):
         """延迟重试"""
         if hasattr(self, '_retry_timer') and self._retry_timer:
@@ -1584,8 +2391,8 @@ class PalletizingTask(Node):
             self._retry_timer = None
         self.execute_state()
 
-    def _emergency_detach(self):
-        """紧急解绑：调用suction/detach + Gazebo放置到当前位置"""
+    def _emergency_detach(self, block_name=None):
+        """紧急解绑真实目标；绝不在失败路径中重定位任何 Gazebo 实体。"""
         # 1. 调用suction/detach
         req = Trigger.Request()
         future = self._suction_detach_client.call_async(req)
@@ -1595,30 +2402,37 @@ class PalletizingTask(Node):
         else:
             self.get_logger().warn('Emergency DETACH failed or not attached')
 
-        # 2. 获取当前block信息
-        idx = self.block_index
-        if idx >= self.num_boxes:
-            return
-        block_name = BLOCK_NAMES[idx]
-        place_pose = PLACE_POSITIONS[block_name]
+        # 2. 只清除真实吸附物料的 MoveIt attached object。物料由 Gazebo
+        # 从吸盘当前位置自然落下；严禁按 block_index 选择另一个实体并
+        # SetEntityState 到码放区，这正是无关物料瞬移/叠层的根因。
+        actual_name = block_name or self._next_pick_id
+        if actual_name is None and self.block_index < self.num_boxes:
+            actual_name = self._block_names[self.block_index]
+        if actual_name:
+            # 仅从末端移除 attached collision；不能复用 _detach_block()，
+            # 后者会把失败物料写入 _placed_blocks/_executed_place_map。
+            aco = AttachedCollisionObject()
+            aco.link_name = EE_LINK
+            aco.object.id = actual_name
+            aco.object.operation = CollisionObject.REMOVE
+            self._apply_attached_collision_object(aco)
 
-        # 3. 用Gazebo SetEntityState将box放到目标位置
-        new_state = EntityState()
-        new_state.name = block_name
-        new_state.pose.position.x = place_pose[0]
-        new_state.pose.position.y = place_pose[1]
-        new_state.pose.position.z = place_pose[2]
-        new_state.pose.orientation.w = 1.0
-        new_state.reference_frame = 'world'
-        new_state.twist = Twist()
-
-        req_set = SetEntityState.Request()
-        req_set.state = new_state
-        future_set = self._gazebo_set_state_client.call_async(req_set)
-        rclpy.spin_until_future_complete(self, future_set, timeout_sec=2.0)
-
-        # 4. 更新Planning Scene
-        self._detach_block(block_name, place_pose)
+            # 给 Gazebo 一点时间让解绑物料自然落回取料面，再按实测位置
+            # 恢复为普通 world collision object。这里没有实体重定位。
+            time.sleep(0.3)
+            live = self._gazebo_pose_cache.get(actual_name)
+            if live is not None:
+                pose = [live.position.x, live.position.y, live.position.z,
+                        0.0, 0.0, 0.0, 1.0]
+            else:
+                pose = self._get_block_pose(actual_name)
+            self._placed_blocks = [
+                name for name in self._placed_blocks if name != actual_name]
+            self._executed_place_map.pop(actual_name, None)
+            self._add_block_as_collision(actual_name, pose, yaw=0.0)
+            self.get_logger().info(
+                f'Emergency detach restored {actual_name} as unpicked '
+                f'collision at ({pose[0]:.3f},{pose[1]:.3f},{pose[2]:.3f})')
 
 
 def main(args=None):
