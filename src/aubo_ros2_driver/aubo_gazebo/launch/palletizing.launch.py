@@ -1,8 +1,6 @@
-import os
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
-    ExecuteProcess,
     IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
@@ -87,17 +85,30 @@ def launch_setup(context, *args, **kwargs):
         output="screen",
     )
 
-    # Controller loading
-    load_joint_state_broadcaster = ExecuteProcess(
-        cmd=['ros2', 'control', 'load_controller', '--set-state', 'active',
-             'joint_state_broadcaster'],
-        output='screen'
+    # Use the controller_manager spawner executable directly.  Calling
+    # ``ros2 control`` here goes through the ros2cli daemon; a stale daemon can
+    # fail with ``xmlrpc ... !rclpy.ok()`` and leave Gazebo with no joint state
+    # or trajectory controller even though the robot entity was spawned.
+    load_joint_state_broadcaster = Node(
+        package="controller_manager",
+        executable="spawner",
+        arguments=[
+            "joint_state_broadcaster",
+            "--controller-manager", "/controller_manager",
+            "--controller-manager-timeout", "60",
+        ],
+        output="screen",
     )
 
-    load_joint_trajectory_controller = ExecuteProcess(
-        cmd=['ros2', 'control', 'load_controller', '--set-state', 'active',
-             'joint_trajectory_controller'],
-        output='screen'
+    load_joint_trajectory_controller = Node(
+        package="controller_manager",
+        executable="spawner",
+        arguments=[
+            "joint_trajectory_controller",
+            "--controller-manager", "/controller_manager",
+            "--controller-manager-timeout", "60",
+        ],
+        output="screen",
     )
 
     # Event handler chain: spawn -> broadcaster -> controller

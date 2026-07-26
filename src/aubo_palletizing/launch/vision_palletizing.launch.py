@@ -48,6 +48,10 @@ def generate_launch_description():
         'vlm_use', default_value='true',
         description='Enable VLM (false=fallback geometric plan only)')
 
+    planning_mode_arg = DeclareLaunchArgument(
+        'planning_mode', default_value='topk_vlm',
+        description='topk_vlm or geometry_best')
+
     vlm_api_key_arg = DeclareLaunchArgument(
         'vlm_api_key', default_value='',
         description='VLM API KEY (empty=use DEFAULT_API_KEY in vlm_client.py or env var)')
@@ -179,6 +183,7 @@ def generate_launch_description():
                     {'use_vlm': LaunchConfiguration('vlm_use')},
                     {'plan_latch': True},
                     {'enable_legacy_full_plan': False},
+                    {'planning_mode': LaunchConfiguration('planning_mode')},
                     {'api_key': LaunchConfiguration('vlm_api_key')},
                     {'api_base': LaunchConfiguration('vlm_api_base')},
                 ],
@@ -212,6 +217,7 @@ def generate_launch_description():
                     {'num_boxes': LaunchConfiguration('num_boxes')},
                     {'multi_sku': LaunchConfiguration('multi_sku')},
                     {'vlm_plan_timeout': 60.0},
+                    {'dynamic_pick_order': True},
                 ],
             )
         ],
@@ -224,6 +230,7 @@ def generate_launch_description():
         seed_arg,
         vlm_model_arg,
         vlm_use_arg,
+        planning_mode_arg,
         vlm_api_key_arg,
         vlm_api_base_arg,
         gazebo_launch,

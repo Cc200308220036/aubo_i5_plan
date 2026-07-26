@@ -50,6 +50,7 @@ class ArtifactCollector(Node):
         self.output_dir = output_dir
         self.latest_place = None
         self.latest_marked = None
+        self.latest_candidate_overlay = None
         self.latest_states = None
         self.step = 0
         self.done = False
@@ -60,6 +61,15 @@ class ArtifactCollector(Node):
         self.create_subscription(
             Image, '/palletizing/marked_image',
             self._marked_callback, qos_profile_sensor_data)
+        self.create_subscription(
+            Image, '/palletizing/candidate_overlay',
+            self._candidate_overlay_callback, qos_profile_sensor_data)
+        self.create_subscription(
+            String, '/palletizing/candidate_set',
+            self._candidate_set_callback, 10)
+        self.create_subscription(
+            String, '/palletizing/next_action',
+            self._next_action_callback, 10)
         self.create_subscription(
             Image, '/palletizing/final_place_rgbd_image',
             self._final_callback, FINAL_QOS)
@@ -76,6 +86,31 @@ class ArtifactCollector(Node):
 
     def _marked_callback(self, msg: Image) -> None:
         self.latest_marked = image_to_bgr(msg)
+
+    def _candidate_overlay_callback(self, msg: Image) -> None:
+        self.latest_candidate_overlay = image_to_bgr(msg)
+        step = max(self.step, 1)
+        self._write_image(
+            f'candidate_overlay_step_{step:02d}.png',
+            self.latest_candidate_overlay)
+
+    def _candidate_set_callback(self, msg: String) -> None:
+        step = max(self.step, 1)
+        path = os.path.join(
+            self.output_dir, f'candidates_step_{step:02d}.json')
+        data = json.loads(msg.data)
+        with open(path, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        self.get_logger().info(f'Saved {path}')
+
+    def _next_action_callback(self, msg: String) -> None:
+        step = max(self.step, 1)
+        path = os.path.join(
+            self.output_dir, f'selected_action_step_{step:02d}.json')
+        data = json.loads(msg.data)
+        with open(path, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        self.get_logger().info(f'Saved {path}')
 
     def _states_callback(self, msg: ModelStates) -> None:
         self.latest_states = msg

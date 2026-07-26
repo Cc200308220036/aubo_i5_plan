@@ -16,10 +16,12 @@
 支持视觉模式：use_vision:=True 时从 /palletizing/detected_blocks 获取位姿
 """
 import rclpy
+import copy
 import math
 import time
 from rclpy.node import Node
 from rclpy.action import ActionClient
+from control_msgs.action import FollowJointTrajectory
 from moveit_msgs.action import MoveGroup, ExecuteTrajectory
 from moveit_msgs.msg import (
     MotionPlanRequest, Constraints, JointConstraint,
@@ -46,6 +48,9 @@ from aubo_palletizing.pallet_positions import (
     # 阶段三 Step 5 多 SKU
     BLOCK_NAMES_VLM,
     PLACE_AREA, BLOCK_INITIAL_POSES_VLM, get_box_dimensions,
+)
+from aubo_palletizing.geometry_candidate_planner import (
+    SingleLayerCandidatePlanner,
 )
 
 JOINT_NAMES = [
@@ -96,11 +101,6 @@ CLEAR_VIEW_X = 0.45
 # 更容易保持同一笛卡尔 IK 分支。
 CLEAR_VIEW_Y = -0.10
 
-# 该顺序已在 seed=42 六 SKU 严格轨迹回归中验证。VLM负责为当前指定
-# SKU 规划码放坐标，不再改变机械臂抓取顺序，避免把唯一一次 OMPL
-# 消耗在后续 Cartesian 搬运不可达的首块上。
-VALIDATED_PICK_ORDER = [
-    'box_4', 'box_5', 'box_3', 'box_1', 'box_2', 'box_0']
 
 class PalletizingTask(Node):
     """码垛任务状态机 - 11步流程"""
@@ -138,6 +138,12 @@ class PalletizingTask(Node):
         # ExecuteTrajectory action client (执行笛卡尔轨迹)
         self._execute_trajectory_client = ActionClient(
             self, ExecuteTrajectory, '/execute_trajectory')
+
+        # 直接检查 ros2_control 轨迹控制器，而不是只检查 MoveIt 的
+        # /execute_trajectory。后者存在并不代表 Gazebo 控制器已激活。
+        self._joint_trajectory_client = ActionClient(
+            self, FollowJointTrajectory,
+            '/joint_trajectory_controller/follow_joint_trajectory')
 
         # Planning Scene service
         self._planning_scene_client = self.create_client(
@@ -184,6 +190,13 @@ class PalletizingTask(Node):
         # 阶段三 Step 5：多 SKU 模式
         self.declare_parameter('multi_sku', False)
         self.declare_parameter('vlm_plan_timeout', 60.0)
+        self.declare_parameter('dynamic_pick_order', True)
+        self.declare_parameter('candidate_beam_width', 160)
+        self.declare_parameter('candidate_max_search_nodes', 350000)
+        self.declare_parameter('controller_ready_timeout', 30.0)
+        # Cartesian 失败时执行只规划不执行的约束对照实验。诊断请求会在
+        # 原失败路径上分别关闭碰撞/jump 检测，并逐段定位首个失败 waypoint。
+        self.declare_parameter('cartesian_failure_diagnostics', True)
 
         # 视觉模式
         self._use_vision = self.get_parameter('use_vision').value
@@ -197,6 +210,14 @@ class PalletizingTask(Node):
         # 阶段三 Step 5：多 SKU 模式初始化
         self._multi_sku = bool(self.get_parameter('multi_sku').value)
         self._vlm_plan_timeout = float(self.get_parameter('vlm_plan_timeout').value)
+        self._dynamic_pick_order = bool(
+            self.get_parameter('dynamic_pick_order').value)
+        self._order_planner = SingleLayerCandidatePlanner(
+            beam_width=int(
+                self.get_parameter('candidate_beam_width').value),
+            max_search_nodes=int(
+                self.get_parameter('candidate_max_search_nodes').value),
+        )
         if self._multi_sku:
             self._block_names = BLOCK_NAMES_VLM  # 6 个 box
             max_boxes = 6
@@ -230,6 +251,9 @@ class PalletizingTask(Node):
             self._next_action_source = None
             self._waiting_vlm = False    # 是否正在等待 VLM 响应
             self._waiting_place_capture = False
+            self._current_request_id = None
+            self._order_candidate_set = None
+            self._unreachable_pick_ids = set()
 
         # 视觉检测结果订阅（仅视觉模式启用）
         if self._use_vision:
@@ -259,6 +283,14 @@ class PalletizingTask(Node):
         self._ompl_pregrasp_used = False
         self._force_fallback_next = False
         self._pregrasp_motion_complete = False
+        self._last_valid_joint_state_time = None
+        self._motion_ready_timer = None
+        self._motion_ready_wait_started = None
+        self._controller_ready_timeout = float(
+            self.get_parameter('controller_ready_timeout').value)
+        self._cartesian_failure_diagnostics = bool(
+            self.get_parameter('cartesian_failure_diagnostics').value)
+        self._cartesian_diagnostic_active = False
 
         # TCP到位检查：记录最近一次Cartesian目标
         self._last_tip_target = None  # (x, y, z, state)
@@ -335,7 +367,59 @@ class PalletizingTask(Node):
 
     def joint_state_callback(self, msg):
         for i, name in enumerate(msg.name):
-            self.current_joint_positions[name] = msg.position[i]
+            if i < len(msg.position) and math.isfinite(msg.position[i]):
+                self.current_joint_positions[name] = msg.position[i]
+
+        stamp_is_valid = bool(
+            msg.header.stamp.sec or msg.header.stamp.nanosec)
+        if (stamp_is_valid
+                and all(name in self.current_joint_positions
+                        for name in JOINT_NAMES)):
+            self._last_valid_joint_state_time = time.monotonic()
+
+    def _motion_system_ready(self):
+        """Return whether both ros2_control feedback and execution are ready."""
+        trajectory_ready = self._joint_trajectory_client.wait_for_server(
+            timeout_sec=0.0)
+        joint_state_fresh = (
+            self._last_valid_joint_state_time is not None
+            and time.monotonic() - self._last_valid_joint_state_time < 2.0)
+        return trajectory_ready and joint_state_fresh
+
+    def _wait_for_motion_system(self):
+        """Delay task start until active controllers provide fresh feedback."""
+        if self.current_state != self.IDLE:
+            if self._motion_ready_timer is not None:
+                self.destroy_timer(self._motion_ready_timer)
+                self._motion_ready_timer = None
+            return
+
+        if self._motion_system_ready():
+            self.destroy_timer(self._motion_ready_timer)
+            self._motion_ready_timer = None
+            self.get_logger().info(
+                'Motion-system gate passed: trajectory controller active and '
+                'fresh complete /joint_states received')
+            self._start_palletizing()
+            return
+
+        elapsed = time.monotonic() - self._motion_ready_wait_started
+        if elapsed >= self._controller_ready_timeout:
+            self.destroy_timer(self._motion_ready_timer)
+            self._motion_ready_timer = None
+            missing = [
+                name for name in JOINT_NAMES
+                if name not in self.current_joint_positions]
+            self.get_logger().error(
+                'Motion-system readiness timeout: ros2_control trajectory '
+                f'action or fresh /joint_states unavailable; missing_joints={missing}')
+            self.transition(self.ABORTED)
+            return
+
+        if int(elapsed) % 5 == 0:
+            self.get_logger().warn(
+                'Waiting for active joint_trajectory_controller and fresh '
+                'complete /joint_states before starting palletizing')
 
     def _model_states_callback(self, msg):
         self._gazebo_pose_cache = {
@@ -502,6 +586,19 @@ class PalletizingTask(Node):
 
     def _start_palletizing(self):
         """启动码垛任务（视觉模式和非视觉模式统一入口）"""
+        # 所有启动路径（视觉回调、视觉超时、自动启动）都必须经过同一
+        # 控制链门禁，避免 MoveIt 可规划但 Gazebo 控制器无法执行时继续
+        # 排除物料或调用 VLM。
+        if not self._motion_system_ready():
+            if self._motion_ready_timer is None:
+                self._motion_ready_wait_started = time.monotonic()
+                self.get_logger().warn(
+                    'Palletizing start deferred: waiting for ros2_control '
+                    'trajectory controller and valid /joint_states')
+                self._motion_ready_timer = self.create_timer(
+                    1.0, self._wait_for_motion_system)
+            return
+
         # 添加所有物料块为碰撞物体
         for name in self._block_names[:self.num_boxes]:
             pose = self._get_block_pose(name)
@@ -516,11 +613,14 @@ class PalletizingTask(Node):
             self._remaining_boxes = []
             for name in self._block_names[:self.num_boxes]:
                 L, W, H = get_box_dimensions(name)
+                pick_pose = self._get_block_pose(name)
                 self._remaining_boxes.append({
                     'id': name,
                     'length': L,
                     'width': W,
                     'height': H,
+                    'pick_x': pick_pose[0],
+                    'pick_y': pick_pose[1],
                 })
             self.get_logger().info(
                 f'逐块闭环模式：初始化 {len(self._remaining_boxes)} 个剩余物料')
@@ -530,6 +630,10 @@ class PalletizingTask(Node):
         self._ompl_pregrasp_used = False
         self._force_fallback_next = False
         self._pregrasp_motion_complete = False
+        if self._multi_sku:
+            self._current_request_id = None
+            self._order_candidate_set = None
+            self._unreachable_pick_ids.clear()
         self.get_logger().info('=== Starting palletizing task! ===')
         self.transition(self.GO_HOME)
 
@@ -602,7 +706,9 @@ class PalletizingTask(Node):
         req = {
             'placed': self._placed_list,
             'remaining': self._remaining_boxes,
+            'selected_pick_id': self._next_pick_id,
             'required_pick_id': self._next_pick_id,
+            'request_id': self._current_request_id,
             # 上一个 VLM 动作若在机器人侧不可执行，下一轮必须先使用已
             # 回归验证的几何前瞻动作恢复，不能再次采纳同一不可达动作。
             'force_fallback': self._force_fallback_next,
@@ -622,25 +728,67 @@ class PalletizingTask(Node):
             f'已请求 VLM 下一个动作 '
             f'(placed={len(self._placed_list)}, '
             f'remaining={len(self._remaining_boxes)}, '
-            f'required_pick_id={self._next_pick_id}, '
+            f'selected_pick_id={self._next_pick_id}, '
+            f'request_id={self._current_request_id}, '
             f'force_fallback={self._force_fallback_next})')
 
     def _prepare_next_pick(self):
-        """按已验证可达顺序选择下一 SKU；VLM仅规划它的放置坐标。"""
-        remaining_ids = {r['id'] for r in self._remaining_boxes}
-        pick_id = next(
-            (bid for bid in VALIDATED_PICK_ORDER if bid in remaining_ids),
-            next(iter(remaining_ids), None))
-        if pick_id is None:
+        """Jointly optimize the next pick ID and complete single-layer layout."""
+        if not self._remaining_boxes:
             return False
+
+        # Refresh unpicked poses before evaluating motion cost/reachability.
+        refreshed = []
+        for item in self._remaining_boxes:
+            updated = dict(item)
+            pose = self._get_block_pose(item['id'])
+            updated['pick_x'] = pose[0]
+            updated['pick_y'] = pose[1]
+            refreshed.append(updated)
+
+        self._refresh_placed_from_gazebo()
+        place_area = {
+            'center': list(PLACE_AREA['center']),
+            'size': list(PLACE_AREA['size']),
+            'z': PLACE_AREA['z'],
+        }
+        try:
+            t0 = time.time()
+            candidate_set = self._order_planner.plan(
+                placed=self._placed_list,
+                remaining=refreshed,
+                place_area=place_area,
+                excluded_root_ids=self._unreachable_pick_ids,
+            )
+            elapsed = time.time() - t0
+        except Exception as exc:
+            self.get_logger().error(
+                f'Dynamic pick-order planning failed: {exc}')
+            return False
+
+        pick_id = candidate_set['selected_pick_id']
+        # Keep refreshed pick coordinates in the authoritative remaining list.
+        refreshed_by_id = {r['id']: r for r in refreshed}
+        self._remaining_boxes = [
+            refreshed_by_id.get(r['id'], r) for r in self._remaining_boxes]
         self._next_pick_id = pick_id
+        self._current_request_id = candidate_set['request_id']
+        self._order_candidate_set = candidate_set
         self._next_place_pose = None
         self._next_place_yaw = 0.0
         self._next_action_source = None
         self._pregrasp_motion_complete = False
+        best = candidate_set['candidates'][0]
         self.get_logger().info(
-            f'Prepared next validated pick: {pick_id}; '
-            'VLM placement will be requested at PRE_GRASP')
+            '=== 动态抓取顺序规划完成 ===\n'
+            f'  selected_pick_id={pick_id}, '
+            f'request_id={self._current_request_id}\n'
+            f'  predicted_order={best.get("predicted_pick_order")}, '
+            f'final_bbox={best.get("predicted_final_bbox_area"):.6f}m2, '
+            f'compactness={best.get("predicted_final_compactness"):.3f}, '
+            f'nodes={candidate_set.get("search_nodes")}, '
+            f'elapsed={elapsed:.3f}s\n'
+            '  VLM placement candidate selection will run at PRE_GRASP')
         return True
 
     def _refresh_placed_from_gazebo(self):
@@ -698,6 +846,13 @@ class PalletizingTask(Node):
         if not pick_id:
             self.get_logger().error(f'next_action 缺少 pick_id: {action}')
             return
+        response_request_id = action.get('request_id')
+        if (self._current_request_id and response_request_id and
+                response_request_id != self._current_request_id):
+            self.get_logger().warn(
+                f'Ignoring stale next_action request_id={response_request_id}; '
+                f'current={self._current_request_id}')
+            return
         if self._next_pick_id is not None and pick_id != self._next_pick_id:
             self.get_logger().error(
                 f'next_action pick_id={pick_id} does not match required '
@@ -722,6 +877,8 @@ class PalletizingTask(Node):
         self.get_logger().info(
             f'=== VLM 下一个动作 (source={source}) ===\n'
             f'  pick_id={pick_id}, x={x:.3f}, y={y:.3f}, yaw={yaw:.3f}\n'
+            f'  candidate_id={action.get("candidate_id", "N/A")}, '
+            f'request_id={response_request_id}\n'
             f'  reason={action.get("reason", "N/A")}')
 
         # 正常路径在 PRE_GRASP 到位、无遮挡 RGB-D ready 后才请求 VLM，
@@ -877,7 +1034,11 @@ class PalletizingTask(Node):
 
     def publish_state(self):
         state_msg = String()
-        block_name = self._block_names[self.block_index] if self.block_index < self.num_boxes else 'none'
+        if self._multi_sku and self._next_pick_id is not None:
+            block_name = self._next_pick_id
+        else:
+            block_name = self._block_names[self.block_index] \
+                if self.block_index < self.num_boxes else 'none'
         state_msg.data = f'{self.current_state} ({block_name})'
         self.state_pub.publish(state_msg)
 
@@ -955,9 +1116,9 @@ class PalletizingTask(Node):
                     f'  place_pose = [x={place_pose[0]:.4f}, '
                     f'y={place_pose[1]:.4f}, z={place_pose[2]:.4f}]\n'
                     f'  place_yaw  = {place_yaw:.4f}\n'
-                    f'  -> vlm=VLM原始坐标；vlm_corrected=几何监督修正；'
-                    f'fallback=确定性几何规划。最终坐标均来自 '
-                    f'/palletizing/next_action 的 x/y 字段\n'
+                    f'  -> vlm_candidate=VLM选择几何候选；'
+                    f'geometry_best/api_fallback=执行几何c01。'
+                    f'最终连续坐标均从不可变 CandidateSet 回填\n'
                     + '=' * 70)
             # ========================================
         else:
@@ -1717,9 +1878,9 @@ class PalletizingTask(Node):
         target_x, target_y = block_pose[0], block_pose[1]
 
         if not self._ompl_pregrasp_used:
-            # 整场任务只允许第一次 PRE_GRASP 使用 OMPL。即使该次物料
-            # 后续失败，恢复流程也不能再次调用 OMPL。
-            self._ompl_pregrasp_used = True
+            # 第一块物料的 PRE_GRASP 使用 OMPL；只有运动真正成功后才在
+            # _on_success 中置位。首块内部重试或换一个首选物料时仍使用
+            # OMPL，不能在一次失败的“尝试”后误切到 Cartesian。
             self.get_logger().info(
                 f'PRE_GRASP first attempt: using {PRE_GRASP_PLANNER_ID}')
             self._plan_and_execute_pose(target_x, target_y, PRE_GRASP_Z)
@@ -1880,6 +2041,8 @@ class PalletizingTask(Node):
 
         self._executing = True
         self._current_waypoints = waypoints  # 保存用于调试
+        self._current_cartesian_start_state = self._build_start_state()
+        self._current_cartesian_start_tip = self._get_tip_position_base()
 
         # 根据当前状态选择 jump_threshold
         jump_thresh = self._get_jump_threshold()
@@ -1889,21 +2052,324 @@ class PalletizingTask(Node):
             f'final=({last_wp.position.x:.3f},'
             f'{last_wp.position.y:.3f},{last_wp.position.z:.3f}) '
             f'state={self.current_state} '
-            f'jump_threshold={jump_thresh}')
+            f'jump_threshold={jump_thresh}, '
+            f'start_joints=['
+            f'{", ".join(f"{j:.4f}" for j in self._get_current_joints())}]')
 
-        req = GetCartesianPath.Request()
-        req.start_state = self._build_start_state()
-        req.group_name = 'manipulator'
-        req.link_name = IK_TARGET_LINK
-        req.waypoints = waypoints
-        req.max_step = CARTESIAN_MAX_STEP
-        req.jump_threshold = jump_thresh
-        # 碰撞检测始终启用，确保机械臂避开未拾取的 box
-        # 已放置的 box 在 PRE_GRASP 前临时移除，避免误挡路径
-        req.avoid_collisions = True
+        req = self._make_cartesian_request(
+            self._current_cartesian_start_state, waypoints,
+            avoid_collisions=True, jump_threshold=jump_thresh)
 
         future = self._cartesian_path_client.call_async(req)
         future.add_done_callback(self._on_cartesian_path_computed)
+
+    def _make_cartesian_request(
+            self, start_state, waypoints, *, avoid_collisions,
+            jump_threshold):
+        """Build a Cartesian request shared by execution and dry-run tests."""
+        req = GetCartesianPath.Request()
+        req.start_state = copy.deepcopy(start_state)
+        req.group_name = 'manipulator'
+        req.link_name = IK_TARGET_LINK
+        req.waypoints = copy.deepcopy(waypoints)
+        req.max_step = CARTESIAN_MAX_STEP
+        req.jump_threshold = jump_threshold
+        req.avoid_collisions = avoid_collisions
+        return req
+
+    def _trajectory_end_state(self, solution):
+        """Convert the last trajectory point into a RobotState for dry-run chaining."""
+        trajectory = solution.joint_trajectory
+        if not trajectory.points:
+            return None
+        state = RobotState()
+        state.is_diff = True
+        state.joint_state.name = list(trajectory.joint_names)
+        state.joint_state.position = list(trajectory.points[-1].positions)
+        return state
+
+    def _finish_cartesian_fraction_failure(self):
+        """Resume the original safe failure handling after dry-run diagnostics."""
+        self._cartesian_diagnostic_active = False
+        self._executing = False
+        # 同一起始构型和 waypoint 的 PRE_PLACE fraction 是确定性的；
+        # 多 SKU 模式重复三次只会得到相同结果并让已吸附物料悬停。
+        if self._multi_sku and self.current_state == self.PRE_PLACE:
+            self._retry_count = self._max_retries - 1
+        if self.current_state in NO_OMPL_FALLBACK_STATES:
+            self.get_logger().error(
+                f'State {self.current_state} does not allow OMPL fallback!')
+            self._on_failure()
+        else:
+            self._fallback_to_ompl()
+
+    def _start_cartesian_failure_diagnostics(self, original_fraction):
+        """Classify collision, jump and continuous-IK causes without execution."""
+        if self._cartesian_diagnostic_active:
+            self._finish_cartesian_fraction_failure()
+            return
+
+        self._cartesian_diagnostic_active = True
+        context = {
+            'state': self.current_state,
+            'original_fraction': float(original_fraction),
+            'start_state': copy.deepcopy(self._current_cartesian_start_state),
+            'waypoints': copy.deepcopy(self._current_waypoints),
+            'variants': {},
+            'pending': 3,
+            'segment_index': 0,
+            'segment_start_state': copy.deepcopy(
+                self._current_cartesian_start_state),
+            'segment_results': [],
+        }
+        self._cartesian_diagnostic_context = context
+        start_tip = self._current_cartesian_start_tip
+        start_tip_text = (
+            f'({start_tip[0]:.3f},{start_tip[1]:.3f},{start_tip[2]:.3f})'
+            if start_tip is not None else 'unknown')
+        joints = self._get_current_joints()
+        waypoint_text = '; '.join(
+            f'w{i}=({p.position.x:.3f},{p.position.y:.3f},'
+            f'{p.position.z:.3f})'
+            for i, p in enumerate(context['waypoints']))
+        self.get_logger().warn(
+            '[Cartesian诊断] 开始约束对照（仅规划、不执行）: '
+            f'state={context["state"]}, original={original_fraction:.6f}, '
+            f'start_tip={start_tip_text}, '
+            f'start_joints=[{", ".join(f"{j:.4f}" for j in joints)}], '
+            f'{waypoint_text}')
+
+        variants = (
+            ('collision_off', False, CARTESIAN_JUMP_THRESH),
+            ('jump_off', True, 0.0),
+            ('collision_and_jump_off', False, 0.0),
+        )
+        for name, avoid_collisions, jump_threshold in variants:
+            req = self._make_cartesian_request(
+                context['start_state'], context['waypoints'],
+                avoid_collisions=avoid_collisions,
+                jump_threshold=jump_threshold)
+            future = self._cartesian_path_client.call_async(req)
+            future.add_done_callback(
+                lambda f, variant=name:
+                self._on_cartesian_diagnostic_variant(f, variant))
+
+    def _on_cartesian_diagnostic_variant(self, future, variant):
+        context = getattr(self, '_cartesian_diagnostic_context', None)
+        if not self._cartesian_diagnostic_active or context is None:
+            return
+        result = future.result()
+        fraction = -1.0 if result is None else float(result.fraction)
+        points = (0 if result is None else
+                  len(result.solution.joint_trajectory.points))
+        context['variants'][variant] = fraction
+        context['pending'] -= 1
+        self.get_logger().warn(
+            f'[Cartesian诊断] variant={variant}: '
+            f'fraction={fraction:.6f}, points={points}')
+        if context['pending'] == 0:
+            self._run_next_cartesian_diagnostic_segment()
+
+    def _run_next_cartesian_diagnostic_segment(self):
+        context = self._cartesian_diagnostic_context
+        index = context['segment_index']
+        if index >= len(context['waypoints']):
+            self._finish_cartesian_diagnostics()
+            return
+        req = self._make_cartesian_request(
+            context['segment_start_state'], [context['waypoints'][index]],
+            avoid_collisions=True,
+            jump_threshold=CARTESIAN_JUMP_THRESH)
+        future = self._cartesian_path_client.call_async(req)
+        future.add_done_callback(
+            lambda f, segment_index=index:
+            self._on_cartesian_diagnostic_segment(f, segment_index))
+
+    def _on_cartesian_diagnostic_segment(self, future, segment_index):
+        context = getattr(self, '_cartesian_diagnostic_context', None)
+        if not self._cartesian_diagnostic_active or context is None:
+            return
+        result = future.result()
+        fraction = -1.0 if result is None else float(result.fraction)
+        points = (0 if result is None else
+                  len(result.solution.joint_trajectory.points))
+        context['segment_results'].append((segment_index, fraction, points))
+        self.get_logger().warn(
+            f'[Cartesian诊断] segment=w{segment_index}: '
+            f'fraction={fraction:.6f}, points={points}, collisions=on, jump=on')
+
+        if result is not None and fraction >= 0.999:
+            end_state = self._trajectory_end_state(result.solution)
+            if end_state is not None:
+                context['segment_start_state'] = end_state
+                context['segment_index'] += 1
+                self._run_next_cartesian_diagnostic_segment()
+                return
+        self._finish_cartesian_diagnostics()
+
+    def _finish_cartesian_diagnostics(self):
+        context = self._cartesian_diagnostic_context
+        original = context['original_fraction']
+        collision_off = context['variants'].get('collision_off', -1.0)
+        jump_off = context['variants'].get('jump_off', -1.0)
+        all_off = context['variants'].get('collision_and_jump_off', -1.0)
+        eps = 0.01
+        if collision_off > original + eps:
+            cause = 'COLLISION_CONSTRAINT'
+        elif jump_off > original + eps:
+            cause = 'JOINT_JUMP_THRESHOLD'
+        elif all_off > max(original, collision_off, jump_off) + eps:
+            cause = 'COLLISION_AND_JUMP_COMBINED'
+        else:
+            cause = 'CONTINUOUS_IK_OR_KINEMATIC_BRANCH'
+        failed_segments = [
+            f'w{i}({fraction:.3f})'
+            for i, fraction, _ in context['segment_results']
+            if fraction < 0.999]
+        failed_text = ','.join(failed_segments) if failed_segments else 'none'
+        self.get_logger().error(
+            '[Cartesian诊断结论] '
+            f'state={context["state"]}, cause={cause}, '
+            f'original={original:.6f}, collision_off={collision_off:.6f}, '
+            f'jump_off={jump_off:.6f}, all_off={all_off:.6f}, '
+            f'first_failed_segment={failed_text}')
+        # 无论默认路线受 IK、碰撞还是 jump 哪项约束限制，替代路线都继续
+        # 保持三项约束开启；因此只有真正安全且完整的路线才可能被执行。
+        if context['state'] in [self.PRE_GRASP, self.PRE_PLACE]:
+            self._start_cartesian_route_search()
+        else:
+            self._finish_cartesian_fraction_failure()
+
+    def _cartesian_route_candidates(self):
+        """Return alternative collision-checked Cartesian corridors."""
+        context = self._cartesian_diagnostic_context
+        start_tip = self._current_cartesian_start_tip
+        if start_tip is None or not context['waypoints']:
+            return []
+        cur_x, cur_y, cur_z = start_tip
+        final_pose = copy.deepcopy(context['waypoints'][-1])
+        target_x = final_pose.position.x
+        target_y = final_pose.position.y
+
+        def pose(x, y, z):
+            return self._make_tip_pose(x, y, z)
+
+        def with_raise(safe_z):
+            points = []
+            if cur_z < safe_z - 0.01:
+                points.append(pose(cur_x, cur_y, safe_z))
+            return points
+
+        routes = []
+        # 最短的安全高度对角线通常比固定 clear-view 折线更容易保持当前
+        # 肘/腕 IK 分支；碰撞检测仍开启，因此不会以安全性换成功率。
+        points = with_raise(SAFE_TRANSIT_Z)
+        points.extend([
+            pose(target_x, target_y, SAFE_TRANSIT_Z),
+            copy.deepcopy(final_pose),
+        ])
+        routes.append(('direct_at_safe_z', points))
+
+        # 改变水平移动次序，绕开默认 X→Y 走廊上的局部奇异区。
+        points = with_raise(SAFE_TRANSIT_Z)
+        points.extend([
+            pose(cur_x, CLEAR_VIEW_Y, SAFE_TRANSIT_Z),
+            pose(target_x, CLEAR_VIEW_Y, SAFE_TRANSIT_Z),
+            pose(target_x, target_y, SAFE_TRANSIT_Z),
+            copy.deepcopy(final_pose),
+        ])
+        routes.append(('y_then_x_corridor', points))
+
+        points = with_raise(SAFE_TRANSIT_Z)
+        points.extend([
+            pose(cur_x, target_y, SAFE_TRANSIT_Z),
+            pose(target_x, target_y, SAFE_TRANSIT_Z),
+            copy.deepcopy(final_pose),
+        ])
+        routes.append(('target_y_then_x', points))
+
+        # safe_z 本身也可能靠近奇异区；额外测试较低和较高两条水平面。
+        for safe_z, name in ((LIFT_Z, 'direct_at_lift_z'),
+                             (SAFE_TRANSIT_Z + 0.03, 'direct_at_high_z')):
+            points = with_raise(safe_z)
+            points.extend([
+                pose(target_x, target_y, safe_z),
+                copy.deepcopy(final_pose),
+            ])
+            routes.append((name, points))
+        return routes
+
+    def _start_cartesian_route_search(self):
+        """Dry-run alternative Cartesian routes before abandoning the block."""
+        context = self._cartesian_diagnostic_context
+        context['route_candidates'] = self._cartesian_route_candidates()
+        context['route_index'] = 0
+        self.get_logger().warn(
+            '[Cartesian路线恢复] 默认路径受当前IK分支限制；开始测试 '
+            f'{len(context["route_candidates"])} 条替代Cartesian路线，'
+            '要求 collisions=on 且 fraction=100%')
+        self._run_next_cartesian_route_candidate()
+
+    def _run_next_cartesian_route_candidate(self):
+        context = self._cartesian_diagnostic_context
+        index = context['route_index']
+        if index >= len(context.get('route_candidates', [])):
+            self.get_logger().error(
+                '[Cartesian路线恢复] 所有替代路线均未完整通过，执行安全恢复')
+            self._finish_cartesian_fraction_failure()
+            return
+        name, waypoints = context['route_candidates'][index]
+        req = self._make_cartesian_request(
+            context['start_state'], waypoints,
+            avoid_collisions=True,
+            jump_threshold=CARTESIAN_JUMP_THRESH)
+        future = self._cartesian_path_client.call_async(req)
+        future.add_done_callback(
+            lambda f, route_name=name, route_waypoints=waypoints:
+            self._on_cartesian_route_candidate(
+                f, route_name, route_waypoints))
+
+    def _on_cartesian_route_candidate(self, future, route_name, waypoints):
+        context = getattr(self, '_cartesian_diagnostic_context', None)
+        if not self._cartesian_diagnostic_active or context is None:
+            return
+        result = future.result()
+        fraction = -1.0 if result is None else float(result.fraction)
+        points = (0 if result is None else
+                  len(result.solution.joint_trajectory.points))
+        max_jump = 0.0
+        if result is not None:
+            trajectory_points = result.solution.joint_trajectory.points
+            for before, after in zip(
+                    trajectory_points[:-1], trajectory_points[1:]):
+                if before.positions and after.positions:
+                    max_jump = max(
+                        max_jump,
+                        max(abs(a - b) for a, b in zip(
+                            after.positions, before.positions)))
+        self.get_logger().warn(
+            f'[Cartesian路线恢复] route={route_name}: '
+            f'fraction={fraction:.6f}, points={points}, '
+            f'max_adjacent_joint_jump={max_jump:.4f}rad')
+        if (result is not None and fraction >= 0.999
+                and max_jump <= 0.5):
+            self.get_logger().warn(
+                f'[Cartesian路线恢复] 选择 route={route_name}；'
+                '该轨迹已在当前关节状态、附着物和碰撞场景下完整预检')
+            self._current_waypoints = copy.deepcopy(waypoints)
+            self._cartesian_diagnostic_active = False
+            self._execute_cartesian_solution(result.solution)
+            return
+        context['route_index'] += 1
+        self._run_next_cartesian_route_candidate()
+
+    def _execute_cartesian_solution(self, solution):
+        """Execute a Cartesian solution already accepted by dry-run checks."""
+        goal = ExecuteTrajectory.Goal()
+        goal.trajectory = solution
+        send_future = self._execute_trajectory_client.send_goal_async(
+            goal, feedback_callback=self._execute_feedback_callback)
+        send_future.add_done_callback(self._execute_goal_response_callback)
 
     def _get_required_fraction(self):
         """根据当前状态返回笛卡尔路径最低fraction"""
@@ -1971,18 +2437,10 @@ class PalletizingTask(Node):
             self.get_logger().warn(
                 f'{self.current_state} Cartesian path only {fraction*100:.1f}% '
                 f'(need {required*100:.1f}%)')
-            self._executing = False
-            # 同一起始构型和 waypoint 的 PRE_PLACE fraction 是确定性的；
-            # 多 SKU 模式重复三次只会得到相同结果并让已吸附物料悬停。
-            # 直接触发安全解绑 + 一轮几何可达动作恢复。
-            if self._multi_sku and self.current_state == self.PRE_PLACE:
-                self._retry_count = self._max_retries - 1
-            if self.current_state in NO_OMPL_FALLBACK_STATES:
-                self.get_logger().error(
-                    f'State {self.current_state} does not allow OMPL fallback!')
-                self._on_failure()
+            if self._cartesian_failure_diagnostics:
+                self._start_cartesian_failure_diagnostics(fraction)
             else:
-                self._fallback_to_ompl()
+                self._finish_cartesian_fraction_failure()
             return
 
         # 关节空间跳变检测：检查相邻点之间是否有异常大的关节角度变化
@@ -2014,13 +2472,7 @@ class PalletizingTask(Node):
                     self._fallback_to_ompl()
                 return
 
-        # 执行笛卡尔轨迹
-        goal = ExecuteTrajectory.Goal()
-        goal.trajectory = result.solution
-
-        send_future = self._execute_trajectory_client.send_goal_async(
-            goal, feedback_callback=self._execute_feedback_callback)
-        send_future.add_done_callback(self._execute_goal_response_callback)
+        self._execute_cartesian_solution(result.solution)
 
     def _fallback_to_ompl(self):
         """笛卡尔路径失败时回退到OMPL规划
@@ -2055,7 +2507,7 @@ class PalletizingTask(Node):
                     tip_pos[0], tip_pos[1], SAFE_TRANSIT_Z, fast_mode=True)
             else:
                 self.get_logger().error(
-                    f'Cannot get tip position for RETREAT OMPL fallback')
+                    'Cannot get tip position for RETREAT OMPL fallback')
                 self._on_failure()
         else:
             self.get_logger().error(
@@ -2167,8 +2619,8 @@ class PalletizingTask(Node):
         if state == self.GO_HOME:
             if self.block_index < self.num_boxes:
                 if self._multi_sku:
-                    # 机械主链直接进入首块 PRE_GRASP；到位后拍摄码放区
-                    # 并请求 VLM 为指定 SKU 给出放置坐标。
+                    # 动态联合规划下一 pick，再进入其 PRE_GRASP；到位后
+                    # 拍摄码放区并让 VLM 选择几何 Top-K 候选。
                     if self._prepare_next_pick():
                         self.transition(self.PRE_GRASP)
                 else:
@@ -2188,6 +2640,11 @@ class PalletizingTask(Node):
                     f'Step 2/2: Planning OMPL to target ({x:.3f},{y:.3f},{z:.3f})')
                 self._plan_and_execute_pose(x, y, z, fast_mode=True)
                 return
+            if not self._ompl_pregrasp_used:
+                self._ompl_pregrasp_used = True
+                self.get_logger().info(
+                    'First-block OMPL PRE_GRASP completed; subsequent blocks '
+                    'will use Cartesian transit')
             self._pregrasp_motion_complete = True
             if self._multi_sku and self._next_place_pose is None:
                 self._request_place_capture()
@@ -2225,14 +2682,18 @@ class PalletizingTask(Node):
                     f'Placed {self._next_pick_id} '
                     f'(placed={len(self._placed_list)}, '
                     f'remaining={len(self._remaining_boxes)})')
+                # Robot/scene state changed after a successful place. A pick
+                # that was unreachable from the previous RETREAT pose may be
+                # reachable now, so allow it to compete again next round.
+                self._unreachable_pick_ids.clear()
 
             self.block_index += 1
             self.get_logger().info(
                 f'Block {self.block_index}/{self.num_boxes} placed!')
             if self.block_index < self.num_boxes:
                 if self._multi_sku and self._remaining_boxes:
-                    # 恢复已验证机械主链：RETREAT 后直接准备下一块并
-                    # Cartesian PRE_GRASP；到位后再拍图调用 VLM。
+                    # RETREAT 后动态重算下一 pick，并进入其 Cartesian
+                    # PRE_GRASP；到位后再拍图调用 VLM。
                     if self._prepare_next_pick():
                         self.transition(self.PRE_GRASP)
                 else:
@@ -2282,12 +2743,23 @@ class PalletizingTask(Node):
                 failed_name = self._next_pick_id
                 failed_state = self.current_state
                 if failed_state == self.PRE_GRASP:
-                    self.get_logger().error(
-                        f'PRE_GRASP for required {failed_name} remained '
-                        'unreachable after retries; aborting instead of '
-                        'looping or changing the validated pick order')
+                    self.get_logger().warn(
+                        f'PRE_GRASP for dynamically selected {failed_name} '
+                        'remained unreachable; excluding it as the immediate '
+                        'root and recomputing pick order')
+                    self._unreachable_pick_ids.add(failed_name)
                     self._retry_count = 0
-                    self.transition(self.ABORTED)
+                    self._next_pick_id = None
+                    self._next_place_pose = None
+                    self._next_action_source = None
+                    self._current_request_id = None
+                    self._pregrasp_motion_complete = False
+                    if self.block_index == 0:
+                        self._ompl_pregrasp_used = False
+                    if self._prepare_next_pick():
+                        self.transition(self.PRE_GRASP)
+                    else:
+                        self.transition(self.ABORTED)
                     return
                 self.get_logger().error(
                     f'Max retries reached for {failed_state} while handling '
@@ -2326,8 +2798,9 @@ class PalletizingTask(Node):
                         f'(累计 {len(self._failed_blocks)})')
 
             # 如果当前已吸附（ATTACH之后的状态），必须先DETACH
-            if self.current_state in [self.LIFT, self.PRE_PLACE, self.PLACE,
-                                       self.DETACH, self.RETREAT]:
+            if self.current_state in [
+                    self.LIFT, self.PRE_PLACE, self.PLACE,
+                    self.DETACH, self.RETREAT]:
                 self.get_logger().info(
                     'Block was attached, calling emergency DETACH...')
                 self._emergency_detach()

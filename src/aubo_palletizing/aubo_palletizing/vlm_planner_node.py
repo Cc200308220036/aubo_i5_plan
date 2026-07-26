@@ -28,6 +28,7 @@ import time
 from typing import Any, Dict, Optional
 
 import numpy as np
+import cv2
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
@@ -42,6 +43,9 @@ from aubo_palletizing.vlm_client import (
 from aubo_palletizing.plan_validator import (
     PlanValidator,
     generate_fallback_plan,
+)
+from aubo_palletizing.geometry_candidate_planner import (
+    SingleLayerCandidatePlanner,
 )
 
 
@@ -59,6 +63,12 @@ class VlmPlannerNode(Node):
         self.declare_parameter('use_vlm', True)  # False 时直接走 fallback
         self.declare_parameter('plan_latch', True)
         self.declare_parameter('enable_legacy_full_plan', False)
+        self.declare_parameter('planning_mode', 'topk_vlm')
+        self.declare_parameter('top_k', 8)
+        self.declare_parameter('near_optimal_area_ratio', 1.03)
+        self.declare_parameter('pick_order_geometry_tie_ratio', 1.01)
+        self.declare_parameter('candidate_beam_width', 160)
+        self.declare_parameter('candidate_max_search_nodes', 350000)
         # API KEY / BASE 可通过 ROS2 参数覆盖（优先级最高）
         self.declare_parameter('api_key', '')
         self.declare_parameter('api_base', '')
@@ -71,8 +81,21 @@ class VlmPlannerNode(Node):
         self._plan_latch = bool(self.get_parameter('plan_latch').value)
         self._enable_legacy_full_plan = bool(
             self.get_parameter('enable_legacy_full_plan').value)
+        self._planning_mode = str(
+            self.get_parameter('planning_mode').value)
         self._api_key = str(self.get_parameter('api_key').value)
         self._api_base = str(self.get_parameter('api_base').value)
+        self._candidate_planner = SingleLayerCandidatePlanner(
+            top_k=int(self.get_parameter('top_k').value),
+            near_optimal_area_ratio=float(
+                self.get_parameter('near_optimal_area_ratio').value),
+            pick_order_geometry_tie_ratio=float(
+                self.get_parameter('pick_order_geometry_tie_ratio').value),
+            beam_width=int(
+                self.get_parameter('candidate_beam_width').value),
+            max_search_nodes=int(
+                self.get_parameter('candidate_max_search_nodes').value),
+        )
 
         # ---------- 客户端 / 校验器 ----------
         self._vlm_client: Optional[PalletVLMClient] = None
@@ -147,6 +170,10 @@ class VlmPlannerNode(Node):
             self._next_action_request_cb, 1)
         self._next_action_pub = self.create_publisher(
             String, '/palletizing/next_action', 1)
+        self._candidate_set_pub = self.create_publisher(
+            String, '/palletizing/candidate_set', 1)
+        self._candidate_overlay_pub = self.create_publisher(
+            Image, '/palletizing/candidate_overlay', 1)
         self._single_step_lock = threading.Lock()
         self._single_step_worker: Optional[threading.Thread] = None
 
@@ -521,7 +548,9 @@ class VlmPlannerNode(Node):
             'z': PLACE_AREA['z'],
         })
         force_fallback = bool(req.get('force_fallback', False))
-        required_pick_id = req.get('required_pick_id')
+        selected_pick_id = (
+            req.get('selected_pick_id') or req.get('required_pick_id'))
+        request_id = req.get('request_id')
 
         if not remaining:
             self.get_logger().warn('单步规划请求无剩余物料，忽略')
@@ -531,7 +560,7 @@ class VlmPlannerNode(Node):
             f'=== 收到单步规划请求 ===\n'
             f'  placed={len(placed)} 个, remaining={len(remaining)} 个, '
             f'place_rgbd={"ready" if self._latest_place_rgbd is not None else "missing"}, '
-            f'required_pick_id={required_pick_id}, '
+            f'selected_pick_id={selected_pick_id}, '
             f'force_fallback={force_fallback}')
 
         with self._single_step_lock:
@@ -546,7 +575,8 @@ class VlmPlannerNode(Node):
                     None if self._latest_place_rgbd is None else
                     self._latest_place_rgbd.copy(),
                     force_fallback,
-                    required_pick_id,
+                    selected_pick_id,
+                    request_id,
                 ),
                 daemon=True,
             )
@@ -559,105 +589,122 @@ class VlmPlannerNode(Node):
         place_area: dict,
         place_rgbd_image: Optional[np.ndarray],
         force_fallback: bool = False,
-        required_pick_id: Optional[str] = None,
+        selected_pick_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> None:
-        """单步规划工作线程：调用 VLM + 校验 + fallback + 发布"""
+        """Generate Top-K geometry, let VLM select an ID, then publish pose."""
         try:
-            action: Optional[Dict[str, Any]] = None
-            source = 'unknown'
+            if not selected_pick_id:
+                raise ValueError('single-step request missing selected_pick_id')
+            t0 = time.time()
+            candidate_set = self._candidate_planner.plan(
+                placed=placed,
+                remaining=remaining,
+                place_area=place_area,
+                selected_pick_id=selected_pick_id,
+                request_id=request_id,
+            )
+            geometry_elapsed = time.time() - t0
+            self.get_logger().info(
+                '=== Top-K 单层几何候选 ===\n'
+                f'  request_id={candidate_set["request_id"]}, '
+                f'state_hash={candidate_set["state_hash"]}, '
+                f'selected_pick_id={candidate_set["selected_pick_id"]}\n'
+                f'  candidates={candidate_set["candidate_count"]}, '
+                f'nodes={candidate_set["search_nodes"]}, '
+                f'truncated={candidate_set["search_truncated"]}, '
+                f'elapsed={geometry_elapsed:.3f}s\n'
+                f'  {json.dumps(candidate_set["candidates"], ensure_ascii=False)}')
 
-            # ---------- 1) 尝试 VLM 单步规划 ----------
+            candidates = candidate_set['candidates']
+            candidate_msg = String()
+            candidate_msg.data = json.dumps(
+                candidate_set, ensure_ascii=False)
+            self._candidate_set_pub.publish(candidate_msg)
+            selected_candidate = candidates[0]
+            source = 'geometry_best'
+            selection_reason = 'geometry c01 deterministic best'
+
             if force_fallback:
-                self.get_logger().warn(
-                    'Robot execution rejected the previous action; using '
-                    'geometry fallback for this recovery turn')
-                # 已发布但未执行的 VLM 动作不能继续留在对话历史中。
-                if self._vlm_client is not None:
-                    self._vlm_client.reset_single_step_context()
-            elif self._use_vlm and self._vlm_client is not None:
+                source = 'geometry_recovery'
+                selection_reason = 'robot rejected previous action; use c01'
+            elif (self._planning_mode == 'topk_vlm' and self._use_vlm and
+                    self._vlm_client is not None):
                 try:
-                    t0 = time.time()
-                    action = self._vlm_client.plan_next_action(
-                        placed, remaining, place_area,
-                        placed_rgbd_image=place_rgbd_image,
-                        required_pick_id=required_pick_id)
-                    elapsed = time.time() - t0
-                    source = 'vlm'
-                    self.get_logger().info(
-                        f'VLM 单步规划成功 ({elapsed:.1f}s): '
-                        f'pick_id={action.get("pick_id")}, '
-                        f'x={action.get("x")}, y={action.get("y")}, '
-                        f'yaw={action.get("yaw")}')
-                except Exception as e:
-                    self.get_logger().error(
-                        f'VLM 单步规划失败: {e}，fallback 到几何计划')
-                    action = None
-
-            # ---------- 2) 校验 VLM 输出 ----------
-            if action is not None:
-                pick_corrected = False
-                if (required_pick_id and
-                        action.get('pick_id') != required_pick_id):
-                    old_pick = action.get('pick_id')
-                    action['pick_id'] = required_pick_id
-                    action['reason'] = (
-                        f'几何监督固定可达抓取顺序: {old_pick}→'
-                        f'{required_pick_id}; ' +
-                        str(action.get('reason', '')))
-                    pick_corrected = True
-                    self.get_logger().warn(
-                        f'VLM pick_id={old_pick} 与指定可达抓取对象 '
-                        f'{required_pick_id} 不一致，已修正 pick_id 并重新校验坐标')
-                ok, issues = self._validate_single_step(
-                    action, placed, remaining, place_area)
-                if ok:
-                    self.get_logger().info('VLM 单步规划校验通过 ✓')
-                    source = 'vlm_corrected' if pick_corrected else 'vlm'
-                else:
-                    self.get_logger().warn(
-                        f'VLM 单步规划校验失败 ({len(issues)} 个问题):')
-                    for s in issues:
-                        self.get_logger().warn(f'  - {s}')
-
-                    # ---------- 2.5) 修正式几何监督 ----------
-                    # 校验失败时，不直接废弃 VLM 坐标，而是尝试最小修正
-                    # 例如：box2 与 box3 在 x 轴重合 10mm
-                    #   → 沿 x 轴向空位置方向推开 10mm + 4mm 裕度
-                    #   → 使物料块稳定放入空位置，防止垛堆坍塌
-                    self.get_logger().info('尝试几何监督修正...')
-                    corrected = self._corrective_supervise(
-                        action, placed, remaining, place_area)
-                    if corrected is not None:
-                        action = corrected
-                        source = 'vlm_corrected'
-                        self.get_logger().info(
-                            f'几何监督修正成功 ✓: '
-                            f'pick_id={action.get("pick_id")}, '
-                            f'x={action.get("x")}, y={action.get("y")}')
+                    overlay = self._render_candidate_overlay(
+                        placed, candidate_set, place_area)
+                    self._publish_candidate_overlay(overlay)
+                    images = [place_rgbd_image, overlay]
+                    selection = self._vlm_client.select_candidate(
+                        candidate_set, placed, remaining, place_area, images)
+                    visual = selection.get('visual_assessment', {})
+                    scene_consistent = visual.get('scene_consistent', True)
+                    anomaly = (
+                        visual.get('placed_drift', False) or
+                        visual.get('tilt_or_stack_anomaly', False) or
+                        visual.get('unknown_obstacle', False))
+                    if not scene_consistent or anomaly:
+                        source = 'geometry_override_visual'
+                        selection_reason = (
+                            'VLM reported scene/anomaly; use geometry c01: ' +
+                            str(selection.get('reason', '')))
                     else:
-                        self.get_logger().warn(
-                            '几何监督修正失败，fallback 到几何规划')
-                        action = None
+                        cid = selection['candidate_id']
+                        selected_candidate = next(
+                            c for c in candidates
+                            if c['candidate_id'] == cid)
+                        source = 'vlm_candidate'
+                        selection_reason = str(selection.get('reason', ''))
+                        self.get_logger().info(
+                            f'VLM Top-K 选择成功: candidate_id={cid}, '
+                            f'confidence={selection.get("confidence", "N/A")}')
+                except Exception as e:
+                    source = 'api_fallback'
+                    selection_reason = f'VLM candidate selection failed: {e}'
+                    self.get_logger().error(
+                        f'{selection_reason}; executing geometry c01')
+            elif self._planning_mode == 'geometry_best':
+                source = 'geometry_best'
+            else:
+                source = 'geometry_no_vlm'
 
-            # ---------- 3) Fallback ----------
-            if action is None:
-                self.get_logger().info('生成 fallback 单步计划...')
-                fallback_remaining = remaining
-                if required_pick_id:
-                    restricted = [
-                        r for r in remaining
-                        if r.get('id') == required_pick_id]
-                    if restricted:
-                        fallback_remaining = restricted
-                action = self._single_step_fallback(
-                    placed, fallback_remaining, place_area)
-                source = 'fallback'
+            if not (self._planning_mode == 'topk_vlm' and self._use_vlm and
+                    self._vlm_client is not None):
+                self._publish_candidate_overlay(
+                    self._render_candidate_overlay(
+                        placed, candidate_set, place_area))
 
-            # ---------- 4) 发布 ----------
+            action = {
+                'pick_id': selected_candidate['pick_id'],
+                'x': selected_candidate['x'],
+                'y': selected_candidate['y'],
+                'yaw': selected_candidate['yaw'],
+                'candidate_id': selected_candidate['candidate_id'],
+                'request_id': candidate_set['request_id'],
+                'state_hash': candidate_set['state_hash'],
+                'plan_revision': candidate_set['plan_revision'],
+                'geometry_metrics': {
+                    key: selected_candidate.get(key) for key in (
+                        'predicted_final_bbox_area',
+                        'predicted_final_bbox_size',
+                        'predicted_final_compactness', 'anchor_gap_mm',
+                        'anchored_boundary_coverage_mm', 'bbox_unused_area',
+                        'contact_length_mm', 'predicted_pick_order')
+                },
+                'reason': selection_reason,
+            }
+            ok, issues = self._validate_single_step(
+                action, placed, remaining, place_area)
+            if not ok:
+                raise RuntimeError(
+                    'geometry candidate failed final validation: ' +
+                    '; '.join(issues))
+
             action['source'] = source
             action['timestamp'] = time.time()
             if self._vlm_client is not None:
-                self._vlm_client.commit_single_step_result(action)
+                self._vlm_client.commit_candidate_result(
+                    candidate_set, selected_candidate)
             msg = String()
             msg.data = json.dumps(action, ensure_ascii=False)
             self._next_action_pub.publish(msg)
@@ -673,6 +720,100 @@ class VlmPlannerNode(Node):
                 if self._single_step_worker is not None and \
                         not self._single_step_worker.is_alive():
                     self._single_step_worker = None
+
+    @staticmethod
+    def _render_candidate_overlay(
+        placed: list,
+        candidate_set: Dict[str, Any],
+        place_area: dict,
+    ) -> np.ndarray:
+        """Render a deterministic top-down candidate map for the VLM."""
+        width, height = 640, 640
+        margin = 55
+        canvas = np.full((height, width, 3), 245, dtype=np.uint8)
+        cx, cy = place_area.get('center', [0.45, 0.21])
+        aw, ah = place_area.get('size', [0.28, 0.30])
+        x_min, x_max = cx - aw / 2, cx + aw / 2
+        y_min, y_max = cy - ah / 2, cy + ah / 2
+
+        def pixel(x, y):
+            u = margin + int((x - x_min) / aw * (width - 2 * margin))
+            v = height - margin - int(
+                (y - y_min) / ah * (height - 2 * margin))
+            return u, v
+
+        cv2.rectangle(
+            canvas, pixel(x_min, y_max), pixel(x_max, y_min),
+            (0, 0, 220), 3)
+        cv2.putText(
+            canvas, 'WORLD XY TOP-K CANDIDATES', (18, 30),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (20, 20, 20), 2)
+        cv2.putText(
+            canvas, 'anchor: LEFT + BOTTOM', (18, 55),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.52, (30, 30, 30), 1)
+
+        for item in placed:
+            yaw = float(item.get('yaw', 0.0))
+            length = float(item.get('length', 0.06))
+            box_width = float(item.get('width', 0.06))
+            if abs(yaw - math.pi / 2) < 1e-3:
+                length, box_width = box_width, length
+            x, y = float(item['x']), float(item['y'])
+            p0 = pixel(x - length / 2, y + box_width / 2)
+            p1 = pixel(x + length / 2, y - box_width / 2)
+            cv2.rectangle(canvas, p0, p1, (100, 100, 100), -1)
+            cv2.rectangle(canvas, p0, p1, (30, 30, 30), 2)
+            cv2.putText(
+                canvas, str(item.get('id')), (p0[0] + 3, p0[1] + 18),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+
+        colors = [
+            (255, 80, 40), (40, 160, 255), (80, 200, 80),
+            (200, 80, 200), (0, 190, 220), (180, 130, 40),
+            (80, 80, 220), (150, 150, 0),
+        ]
+        for index, candidate in enumerate(candidate_set.get('candidates', [])):
+            yaw = float(candidate.get('yaw', 0.0))
+            pick_id = candidate.get('pick_id')
+            # CandidateSet does not repeat dimensions; recover them from the
+            # first completion action, which always represents this root.
+            first = (candidate.get('completion_plan') or [{}])[0]
+            length = float(first.get('length', 0.06))
+            box_width = float(first.get('width', 0.06))
+            if abs(yaw - math.pi / 2) < 1e-3:
+                length, box_width = box_width, length
+            x, y = float(candidate['x']), float(candidate['y'])
+            p0 = pixel(x - length / 2, y + box_width / 2)
+            p1 = pixel(x + length / 2, y - box_width / 2)
+            color = colors[index % len(colors)]
+            overlay = canvas.copy()
+            cv2.rectangle(overlay, p0, p1, color, -1)
+            cv2.addWeighted(overlay, 0.20, canvas, 0.80, 0, canvas)
+            cv2.rectangle(canvas, p0, p1, color, 3)
+            cv2.putText(
+                canvas,
+                f'{candidate["candidate_id"]}:{pick_id}',
+                (p0[0] + 2, max(75, p0[1] - 5)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 2)
+
+        cv2.putText(
+            canvas, '+X ->', (width - 110, height - 18),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (20, 20, 20), 1)
+        cv2.putText(
+            canvas, '+Y', (12, 90),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (20, 20, 20), 1)
+        return canvas
+
+    def _publish_candidate_overlay(self, overlay: np.ndarray) -> None:
+        msg = Image()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'base_link'
+        msg.height, msg.width = overlay.shape[:2]
+        msg.encoding = 'bgr8'
+        msg.is_bigendian = False
+        msg.step = msg.width * 3
+        msg.data = overlay.tobytes()
+        self._candidate_overlay_pub.publish(msg)
 
     def _validate_single_step(
         self,

@@ -398,6 +398,151 @@ class PalletVLMClient:
         self._single_step_recent_turns: List[Dict[str, Any]] = []
         self._single_step_max_recent_turns = 4
         self._single_step_pending: Optional[Dict[str, Any]] = None
+        # Top-K 候选选择历史只保存已执行的最小结果，不保存旧候选表或图像。
+        self._candidate_recent_results: List[Dict[str, Any]] = []
+
+    def select_candidate(
+        self,
+        candidate_set: Dict[str, Any],
+        placed_list: List[Dict[str, Any]],
+        remaining_boxes: List[Dict[str, Any]],
+        place_area: Dict[str, Any],
+        images: Optional[List[np.ndarray]] = None,
+    ) -> Dict[str, Any]:
+        """Ask the VLM to select one immutable geometry candidate.
+
+        The response cannot supply a pick ID or continuous pose.  The caller
+        must resolve ``candidate_id`` against its local CandidateSet.
+        """
+        candidates = candidate_set.get('candidates', [])
+        if not candidates:
+            raise ValueError('candidate_set contains no candidates')
+
+        visible_candidates = []
+        for candidate in candidates:
+            visible_candidates.append({
+                key: candidate.get(key) for key in (
+                    'candidate_id', 'pick_id', 'x', 'y', 'yaw',
+                    'contact_edges', 'contact_length_mm',
+                    'predicted_final_bbox_area',
+                    'predicted_final_bbox_size',
+                    'predicted_final_compactness', 'anchor_gap_mm',
+                    'anchored_boundary_coverage_mm', 'bbox_unused_area',
+                    'motion_cost', 'predicted_pick_order')
+            })
+        dynamic = {
+            'schema_version': candidate_set.get('schema_version'),
+            'request_id': candidate_set.get('request_id'),
+            'plan_revision': candidate_set.get('plan_revision'),
+            'state_hash': candidate_set.get('state_hash'),
+            'selected_pick_id': candidate_set.get('selected_pick_id'),
+            'geometry_best_candidate_id': candidate_set.get(
+                'geometry_best_candidate_id'),
+            'placed_actual': placed_list,
+            'remaining': remaining_boxes,
+            'place_area': place_area,
+            'candidates': visible_candidates,
+            'recent_executed_results': self._candidate_recent_results[-2:],
+        }
+        prompt = (
+            '系统已经联合优化抓取顺序，并锁定 selected_pick_id；几何层已经'
+            '生成全部满足边界、碰撞、连通性和完整可放性的近优候选。'
+            '请结合本轮 PLACE_AREA RGB-D 和候选俯视图，选择视觉上最合理的'
+            'candidate_id。禁止更换 pick_id，禁止生成或修改 x/y/z/yaw。'
+            '若图像未显示明显漂移、倾斜或未知障碍，优先选择预测最终紧凑率高、'
+            '空洞小、接触充分的候选。只输出严格 JSON。\n'
+            f'动态状态：{json.dumps(dynamic, ensure_ascii=False, separators=(",", ":"))}\n'
+            '输出格式：'
+            '{"schema_version":"topk_candidate_v1",'
+            '"request_id":"...","plan_revision":1,"state_hash":"...",'
+            '"candidate_id":"c01","confidence":0.9,'
+            '"visual_assessment":{"scene_consistent":true,'
+            '"placed_drift":false,"tilt_or_stack_anomaly":false,'
+            '"unknown_obstacle":false},"reason":"..."}')
+        system_prompt = (
+            '你是工业码垛候选审查器。连续几何坐标由确定性规划器负责；'
+            '你只能从输入 candidates 中选择一个 candidate_id。'
+            '不得输出新的 pick_id 或放置坐标，所有输出必须是 JSON。')
+
+        rgb_images = []
+        for image in images or []:
+            if image is None:
+                continue
+            converted = image
+            if converted.ndim == 3 and converted.shape[2] == 3:
+                converted = converted[:, :, ::-1].copy()
+            rgb_images.append(converted)
+        user_message = _build_user_prompt(rgb_images, prompt)
+        messages = [
+            {'role': 'system', 'content': system_prompt},
+            user_message,
+        ]
+
+        import sys
+        print('\n' + '=' * 80, file=sys.stderr)
+        print('[VLM TopK 输入] candidate selection prompt:', file=sys.stderr)
+        print(prompt, file=sys.stderr)
+        print('=' * 80 + '\n', file=sys.stderr)
+        sys.stderr.flush()
+
+        content = request_vlm_messages(
+            messages=messages,
+            model=self.model,
+            temperature=self.temperature,
+            max_tokens=min(max(self.max_tokens, 1024), 2048),
+            timeout=self.timeout,
+            api_key=self.api_key,
+            api_base=self.api_base,
+            thinking={'type': 'disabled'},
+        )
+        print('\n' + '=' * 80, file=sys.stderr)
+        print('[VLM TopK 输出] 原始响应:', file=sys.stderr)
+        print(content, file=sys.stderr)
+        print('=' * 80 + '\n', file=sys.stderr)
+        sys.stderr.flush()
+
+        selection = parse_response_json(content)
+        if not isinstance(selection, dict):
+            raise RuntimeError('VLM candidate response is not a JSON object')
+        for key in ('request_id', 'state_hash', 'candidate_id'):
+            if key not in selection:
+                raise RuntimeError(
+                    f'VLM candidate response missing {key}: {selection}')
+        if selection.get('request_id') != candidate_set.get('request_id'):
+            raise RuntimeError('VLM candidate request_id mismatch')
+        if selection.get('state_hash') != candidate_set.get('state_hash'):
+            raise RuntimeError('VLM candidate state_hash mismatch')
+        if int(selection.get('plan_revision', -1)) != int(
+                candidate_set.get('plan_revision', -2)):
+            raise RuntimeError('VLM candidate plan_revision mismatch')
+        valid_ids = {c.get('candidate_id') for c in candidates}
+        if selection.get('candidate_id') not in valid_ids:
+            raise RuntimeError(
+                f'VLM selected unknown candidate_id: {selection}')
+        if any(key in selection for key in ('pick_id', 'x', 'y', 'z', 'yaw')):
+            raise RuntimeError(
+                'VLM candidate response attempted to override geometry fields')
+        return selection
+
+    def commit_candidate_result(
+        self,
+        candidate_set: Dict[str, Any],
+        selected_candidate: Dict[str, Any],
+        outcome: str = 'published',
+    ) -> None:
+        """Keep only a compact authoritative result for future context."""
+        self._candidate_recent_results.append({
+            'plan_revision': candidate_set.get('plan_revision'),
+            'candidate_id': selected_candidate.get('candidate_id'),
+            'pick_id': selected_candidate.get('pick_id'),
+            'executed_pose': {
+                'x': selected_candidate.get('x'),
+                'y': selected_candidate.get('y'),
+                'yaw': selected_candidate.get('yaw'),
+            },
+            'outcome': outcome,
+        })
+        self._candidate_recent_results = self._candidate_recent_results[-2:]
 
     def plan_palletizing(
         self,

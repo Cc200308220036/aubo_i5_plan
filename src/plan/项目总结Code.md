@@ -1051,3 +1051,40 @@ src/plan/test_results/run_vlm_full_test.sh \
 RGB-D 应先由几何层转换为世界坐标高度栅格、占用轮廓、空洞和实际接触关系，再把带候选编号的叠加图交给 VLM判断偏移、遮挡和视觉异常。VLM不再承担毫米级算术。对于多层任务，候选增加 `z/layer`，并硬性检查支撑率（建议至少 95%）、重心投影、承重和层面高度。
 
 详细的六步坐标来源、边界覆盖分析、根因、候选接口和下一轮验收门槛见 `src/plan/test_results/2026-07-19_vlm_main_chain/测试分析.md`。
+
+## 18. 单层动态抓取顺序 + VLM Top-K 候选实现（2026-07-21）
+
+已删除 `box_4→box_5→box_3→box_1→box_2→box_0` 固定顺序约束。新增 `geometry_candidate_planner.py`，每轮对所有 remaining SKU 联合搜索 `pick_id + yaw + 单层放置位置`，以最终包围盒面积、锚定、空洞和边界覆盖为主目标，几何近似时才使用抓取运动成本决定顺序；实际放置后根据 Gazebo 位姿重新规划。
+
+VLM不再输出连续坐标，只能从几何层提供的全局近优 CandidateSet 中返回 `candidate_id`。规划节点校验 `request_id/state_hash/plan_revision` 后从本地候选表回填 `x/y/yaw`；API失败、非法 ID、坐标篡改或视觉异常均执行几何最优 c01，不再进行 84–94mm 的局部推开修正。
+
+当前 6 SKU 离线逐轮闭环自动得到 `box_4→box_5→box_2→box_3→box_1→box_0`，最终包围盒 `0.184×0.248=0.045632m²`、紧凑率 `93.79%`。候选 JSON、候选俯视图和最终动作已加入自动采集。多层和数值高度栅格本轮未实施。完整测试说明见 `src/plan/TopK单层改进测试说明.md`。
+## 2026-07-26 MoveIt Cartesian 约束诊断与路线恢复
+
+针对 `2026-07-21_controller_fix` 中相同 Cartesian 请求稳定停在
+76%～88%的问题，任务节点新增了失败约束对照诊断。默认路径 fraction
+不足时保持机械臂和附着物不动，分别进行 `collision_off`、`jump_off`、
+`collision_and_jump_off` 三组只规划不执行的 dry-run，并把多 waypoint
+拆成单段连续计算，日志以 `[Cartesian诊断结论]` 输出约束类别和首个失败
+segment。每次 Cartesian 请求同时记录六关节起始角，后续可以直接比较不同
+IK 分支；参数 `cartesian_failure_diagnostics` 默认开启。
+
+固定 `seed=42`、`geometry_best`、关闭外部 VLM 的完整对照实验保存在
+`test_results/2026-07-26_cartesian_diagnosis/terminal.log`。机器人、控制器、
+MoveIt、视觉和吸附服务正常，6/6 物料完成，六次 PRE_PLACE 均为 100%，
+最终返回 HOME、采集最终 RGB-D 并进入 DONE。其中历史上同一
+`box_5 → (0.370, 0.204, yaw=0)` 路径曾只有 77.9%，本次和第二次复验均为
+100%；第二次该路径的起始关节为
+`[-0.1985, 0.5287, 2.4252, -5.9575, 1.5708, -0.1985]`。因此目标点和
+固定场景并非必然不可达，规划成败依赖首次 OMPL 后延续下来的关节/IK
+分支；旧日志没有记录失败时关节角，所以尚不能严谨地区分历史失败点是
+局部 IK 无解还是该分支上的自碰撞，新增三组对照会在下一次出现低 fraction
+时完成这一细分。
+
+针对已确认的“单一固定走廊不适配所有关节分支”，默认路线失败后不再立即
+解绑物料，而是从同一实时 RobotState 离线测试五条 Cartesian 替代路线：
+安全高度直达、Y→X 走廊、目标Y优先、LIFT高度直达和更高平面直达。所有
+替代路线均保持 attached box、`avoid_collisions=true`、jump threshold 和
+固定末端姿态，只有 `fraction>=99.9%` 且相邻轨迹点最大关节跳变不超过
+0.5 rad 才执行；全部失败后才进入原安全恢复。这不引入后续 OMPL，也不
+降低原有安全阈值。

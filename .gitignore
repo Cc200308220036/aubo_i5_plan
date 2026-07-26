@@ -16,3 +16,8 @@ __pycache__/
 # OS
 .DS_Store
 Thumbs.db
+
+# Other
+src/plan/test_results/
+.ros_log/
+.runtime_home/
